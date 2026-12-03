@@ -62,7 +62,7 @@ On Ubuntu the installer builds OpenStint from a pinned upstream commit, so the
 first run takes about 5-10 minutes on a Pi 4.
 
 After it finishes: open `http://<hostname>.local/` from the wired side, or join
-the **RC Race Event** Wi-Fi and open `http://race/`. On the Pi,
+the **RC Race Event** Wi-Fi, tap **Continue** on the welcome page, or open `http://race.rcracehq.com`. On the Pi,
 `journalctl -u openstint -f` shows decoder `S` lines every second.
 
 ## Status screen
@@ -71,7 +71,7 @@ Any screen on the Pi's console (HDMI, or a small SPI LCD once its overlay is
 set up) shows a status page that refreshes every 2 seconds:
 
 - **Wired:** the `eth0` address and whether there's internet, or `OFFLINE`
-- **Wi-Fi:** the event Wi-Fi name, `http://race/`, and how many devices joined
+- **Wi-Fi:** the event Wi-Fi name, the race page address, and how many devices joined
 - **Race:** the heat on track (starting / racing / time left / leader), else
   the last one
 - **Problems** in red: SDR not plugged in, decoder stopped or silent, noisy
@@ -163,7 +163,7 @@ Parts list, loop wiring and an ASCII schematic: [docs/hardware.md](docs/hardware
 | web | container `lapcounter-web-1` (gunicorn) | 127.0.0.1:8080 (Pi only; use :80) | same DB |
 | pa (Pi audio jack) | container `lapcounter-pa-1`, only if the Pi has sound and the build has it | — | plays race audio on the 3.5 mm jack + HDMI when switched on from Admin → Race audio |
 | Event hotspot | NetworkManager `race-hotspot`, `race-portal-firewall.service` | — | — |
-| Captive portal | `race-portal.service` | :80 | serves the app at `http://race/` and `http://<pi>.local/` |
+| Captive portal | `race-portal.service` | :80 | welcome page (Continue turns on internet for 12 h), then the app at `http://race.rcracehq.com/`, `http://race/` and `http://<pi>.local/` |
 | DHCP/DNS | `dnsmasq` (`/etc/dnsmasq.d/race-dns.conf`) | 53, 67 on `wlan0` | |
 
 ## OpenStint

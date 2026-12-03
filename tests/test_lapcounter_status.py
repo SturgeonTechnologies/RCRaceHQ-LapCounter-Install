@@ -281,3 +281,30 @@ def test_laptime_formats():
     assert ls._laptime(75250) == "1:15.250"
     assert ls._laptime(None) == "–"
     assert ls._total(305400) == "5:05.4"
+
+
+# ── QR code on HDMI ─────────────────────────────────────────────────────────
+
+def _has_qr(st):
+    ls.QR_CACHE.clear()
+    img = ls.draw_hdmi(st, 1280, 720, now=0)
+    return dict((c, n) for n, c in img.getcolors(1 << 24)).get((255, 255, 255), 0) > 10000
+
+
+@pytest.mark.parametrize("phase,shown", [
+    (None, True), ("finished", True), ("countdown", False), ("running", False),
+    ("finishing", False),
+])
+def test_qr_shows_between_races(phase, shown):
+    pytest.importorskip("qrcode")
+    race = {**TWELVE, "phase": phase} if phase else None
+    assert _has_qr(healthy(race=race, wifi_on=True, wifi_up=True)) is shown
+
+
+def test_no_qr_without_event_wifi():
+    assert not _has_qr(healthy(race=None, wifi_on=False, wifi_up=False))
+
+
+def test_hdmi_draws_without_qrcode_package(monkeypatch):
+    monkeypatch.setitem(sys.modules, "qrcode", None)
+    assert not _has_qr(healthy(race=None, wifi_on=True, wifi_up=True))

@@ -7,12 +7,17 @@ DNAT'd here by the race_portal nftables table. This server:
   * answers any host other than the event hostname with a 302 to
     http://race/ (that is what makes phones pop the "sign in to network" sheet
     from their connectivity probes), and
-  * on a request for the event hostname itself, adds the client's IPv4 address
-    to the nftables `allowed` set (with a timeout) and serves the lap counter
-    app by proxying to 127.0.0.1:<app port>. So the event address is just
-    http://race/ (check-in at http://race/checkin, kiosk at http://race/kiosk),
-    with no port to explain. From then on the client's other traffic is
-    forwarded and NATed out the uplink.
+  * on the event hostname, shows a short welcome page (WELCOME_PATHS) until the
+    person taps Continue. That adds the client's IPv4 address to the nftables
+    `allowed` set (with a timeout), so its other traffic is forwarded and NATed
+    out the uplink, and sends it on to the page it asked for.
+  * serves everything else on the event hostname from the lap counter app, by
+    proxying to 127.0.0.1:<app port>. Opening one of the staff and display pages
+    (kiosk, overlay, admin...) lets the client through with no welcome page.
+
+The event answers to http://race/ and, because browsers treat a single word as a
+search, to a full name too (PORTAL_FQDN, http://race.rcracehq.com/), which the
+Pi's own DNS points here.
 
 With race_hotspot_web_on_eth0 it also listens on the wired side and proxies the
 app there too (http://<pi>.local/): no nft grant, since wired clients aren't
@@ -43,6 +48,7 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.parse
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -56,6 +62,7 @@ class Config:
     gateway: ipaddress.IPv4Address
     network: ipaddress.IPv4Network
     hostname: str
+    fqdn: str  # full name for browsers that search for single words; "" = none
     hostnames: frozenset[str]
     nft_table: str
     nft_set: str
@@ -69,13 +76,16 @@ class Config:
         prefix = int(env.get("PORTAL_PREFIX", "24"))
         hostname = env.get("PORTAL_HOSTNAME", "race").lower()
         domain = env.get("PORTAL_DOMAIN", "lan").lower()
+        fqdn = env.get("PORTAL_FQDN", "").lower()
         return cls(
             listen_addr=env.get("PORTAL_LISTEN", str(gateway)),
             listen_port=int(env.get("PORTAL_PORT", "80")),
             gateway=gateway,
             network=ipaddress.IPv4Network(f"{gateway}/{prefix}", strict=False),
             hostname=hostname,
-            hostnames=frozenset({hostname, f"{hostname}.{domain}", str(gateway)}),
+            fqdn=fqdn,
+            hostnames=frozenset({hostname, f"{hostname}.{domain}", str(gateway)}
+                                | ({fqdn} if fqdn else set())),
             nft_table=env.get("PORTAL_NFT_TABLE", "race_portal"),
             nft_set=env.get("PORTAL_NFT_SET", "allowed"),
             timeout=env.get("PORTAL_TIMEOUT", "12h"),
@@ -86,6 +96,11 @@ class Config:
     @property
     def portal_url(self) -> str:
         return f"http://{self.hostname}/"
+
+    @property
+    def typed_url(self) -> str:
+        """The address to tell people: a full name if there is one."""
+        return f"http://{self.fqdn or self.hostname}/"
 
 
 # Hop-by-hop headers (RFC 9110 7.6.1) never cross the proxy, and the client's
@@ -100,6 +115,14 @@ CLIENT_FORWARDING = frozenset({
 MAX_BODY = 1024 * 1024        # the app's own cap is 64 KiB
 UPSTREAM_TIMEOUT = 90         # > the app's 55 s live stream
 GRANT_REFRESH = 600           # re-run nft for a client at most every 10 min
+ALLOWED_REFRESH = 30          # trust an nft "already allowed" answer this long
+MAX_FORM = 4096               # the Continue button's form
+CONTINUE_PATH = "/portal/continue"
+# Pages racers land on: welcome page first.
+WELCOME_PATHS = frozenset({"/", "/checkin"})
+# Staff and display pages, opened on purpose: no welcome page, let through as is.
+TOOL_PATHS = ("/kiosk", "/overlay", "/audio", "/admin", "/events", "/race",
+              "/transponders", "/settings", "/login", "/setup")
 
 
 def upstream_headers(headers, client: str) -> list[tuple[str, str]]:
@@ -165,24 +188,43 @@ def nft_add_command(cfg: Config, addr: ipaddress.IPv4Address) -> list[str]:
 
 
 class GrantCache:
-    """Every page, script and live-stream request for http://race/ comes through
-    the portal now, so don't run nft for each one: once per client per
-    GRANT_REFRESH is plenty against a 12 h timeout."""
+    """Every page, script and live-stream request comes through the portal, so
+    don't run nft for each one: remember for a while who has been let through."""
 
     def __init__(self, refresh: float = GRANT_REFRESH, clock=time.monotonic):
         self.refresh = refresh
         self.clock = clock
-        self._last: dict[str, float] = {}
+        self._until: dict[str, float] = {}
         self._lock = threading.Lock()
 
     def fresh(self, client: str) -> bool:
         with self._lock:
-            last = self._last.get(client)
-            return last is not None and self.clock() - last < self.refresh
+            return self.clock() < self._until.get(client, float("-inf"))
 
-    def mark(self, client: str) -> None:
+    def mark(self, client: str, ttl: float | None = None) -> None:
         with self._lock:
-            self._last[client] = self.clock()
+            self._until[client] = self.clock() + (self.refresh if ttl is None else ttl)
+
+
+def is_allowed(cfg: Config, client: str, run=subprocess.run) -> bool:
+    """True if the firewall is already letting this client through."""
+    addr = client_to_allow(cfg, client)
+    if addr is None:
+        return False
+    return run(["nft", "get", "element", "inet", cfg.nft_table, cfg.nft_set, f"{{ {addr} }}"],
+               capture_output=True, text=True, check=False).returncode == 0
+
+
+def safe_next(value: str) -> str:
+    """Where Continue goes: a path on this site, else the home page."""
+    if (not value.startswith("/") or value.startswith("//") or len(value) > 512
+            or "\\" in value or any(not 0x20 < ord(c) < 0x7F for c in value)):
+        return "/"
+    return value
+
+
+def is_tool_page(path: str) -> bool:
+    return any(path == p or path.startswith(p + "/") for p in TOOL_PATHS)
 
 
 def grant_access(cfg: Config, client: str, run=subprocess.run) -> bool:
@@ -199,9 +241,48 @@ def grant_access(cfg: Config, client: str, run=subprocess.run) -> bool:
 
 STATUS_TEXT = {
     "online": "You're connected. Internet access is on for this device.",
-    "offline": "You're on the event network, but internet access couldn't be turned on.",
+    "offline": "You're on the event network, but internet access is off.",
     "wired": "You're on the track network.",
 }
+
+
+PAGE_STYLE = """body{font-family:system-ui,sans-serif;background:#0e1116;color:#eceff3;
+max-width:26rem;margin:0 auto;padding:3rem 1.25rem;text-align:center}
+h1{font-size:1.7rem;margin:0 0 .75rem}p{color:#aab4c2;line-height:1.5}strong{color:#eceff3}
+button,.go{display:block;width:100%;box-sizing:border-box;margin:2rem 0;padding:1.1rem;border:0;
+border-radius:.75rem;background:#d62828;color:#fff;font:700 1.25rem system-ui,sans-serif;
+text-decoration:none}"""
+
+
+def _page(title: str, body: str) -> bytes:
+    # Self-contained: nothing else loads before the phone is let through.
+    return f"""<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>{title}</title>
+<style>{PAGE_STYLE}</style>
+</head><body>
+{body}
+</body></html>
+""".encode()
+
+
+def welcome_page(cfg: Config, next_path: str) -> bytes:
+    title = html.escape(cfg.title)
+    return _page(title, f"""<h1>Welcome to {title}</h1>
+<p>Tap Continue to turn on internet for this device and see the races.</p>
+<form method="post" action="{CONTINUE_PATH}">
+<input type="hidden" name="next" value="{html.escape(next_path)}">
+<button type="submit">Continue</button>
+</form>
+<p>To come back later, open <strong>{html.escape(cfg.typed_url)}</strong> in your browser.</p>""")
+
+
+def no_internet_page(cfg: Config, next_path: str) -> bytes:
+    title = html.escape(cfg.title)
+    return _page(title, f"""<h1>{title}</h1>
+<p>Internet couldn't be turned on for this device. You can still see the races.</p>
+<a class="go" href="{html.escape(next_path)}">See the races</a>""")
 
 
 def landing_page(cfg: Config, status: str) -> bytes:
@@ -215,7 +296,7 @@ def landing_page(cfg: Config, status: str) -> bytes:
 </head><body>
 <h1>{title}</h1>
 <p>{html.escape(text, quote=False)}</p>
-<p>The event page isn't running yet. Try again in a minute at <strong>{html.escape(cfg.portal_url)}</strong>.</p>
+<p>The event page isn't running yet. Try again in a minute at <strong>{html.escape(cfg.typed_url)}</strong>.</p>
 </body></html>
 """.encode()
 
@@ -260,6 +341,35 @@ def make_handler(cfg: Config, grants: GrantCache | None = None):
             if ok:
                 grants.mark(client)
             return ok
+
+        def _allowed(self, client: str) -> bool:
+            if grants.fresh(client):
+                return True
+            ok = is_allowed(cfg, client)
+            if ok:
+                grants.mark(client, ALLOWED_REFRESH)
+            return ok
+
+        def _continue(self, client: str) -> None:
+            """The Continue button: let this client through, then on to the app."""
+            if self.command != "POST":
+                self._send(303, headers={"Location": "/"})
+                return
+            try:
+                length = int(self.headers.get("Content-Length") or 0)
+            except ValueError:
+                length = -1
+            if not 0 <= length <= MAX_FORM:
+                self._send(413)
+                return
+            form = urllib.parse.parse_qs(self.rfile.read(length).decode("latin-1"))
+            next_path = safe_next((form.get("next") or ["/"])[0])
+            if self._grant(client):
+                self._send(303, headers={"Location": next_path})
+                return
+            grants.mark(client, ALLOWED_REFRESH)  # don't loop back to the welcome page
+            self._send(200, no_internet_page(cfg, next_path),
+                       {"Content-Type": "text/html; charset=utf-8"})
 
         def _proxy(self, client: str) -> bool:
             """Serve this request from the app. False if the app can't be reached
@@ -321,10 +431,21 @@ def make_handler(cfg: Config, grants: GrantCache | None = None):
                 code = 302 if self.command in ("GET", "HEAD") else 303
                 self._send(code, headers={"Location": cfg.portal_url})
                 return
-            if action == "wired":
-                status = "wired"
-            else:
-                status = "online" if self._grant(client) else "offline"
+            status = "wired"
+            if action == "portal":
+                path = self.path.split("?", 1)[0]
+                if path == CONTINUE_PATH:
+                    self._continue(client)
+                    return
+                viewing = self.command in ("GET", "HEAD")
+                if viewing and is_tool_page(path):
+                    status = "online" if self._grant(client) else "offline"
+                else:
+                    status = "online" if self._allowed(client) else "offline"
+                    if viewing and status == "offline" and path in WELCOME_PATHS:
+                        self._send(200, welcome_page(cfg, safe_next(self.path)),
+                                   {"Content-Type": "text/html; charset=utf-8"})
+                        return
             if self._proxy(client):
                 return
             self._send(200, landing_page(cfg, status),
