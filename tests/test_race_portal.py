@@ -127,7 +127,7 @@ def test_landing_page_escapes_title():
 
 
 @pytest.mark.parametrize("status,text", [
-    ("online", "Internet access is on"), ("offline", "couldn't be turned on"),
+    ("online", "Internet access is on"), ("offline", "internet access is off"),
     ("wired", "on the track network"),
 ])
 def test_landing_page_status(status, text):
@@ -144,6 +144,7 @@ HOTSPOT_CFG = portal.Config.from_env({"PORTAL_GATEWAY": "127.0.0.1", "PORTAL_PRE
 def _serve(monkeypatch, cfg):
     granted = []
     monkeypatch.setattr(portal, "grant_access", lambda cfg, client: granted.append(client) or True)
+    monkeypatch.setattr(portal, "is_allowed", lambda cfg, client: client in granted)
     srv = ThreadingHTTPServer(("127.0.0.1", 0), portal.make_handler(cfg))
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     return srv, granted
@@ -187,12 +188,102 @@ def test_probe_is_redirected_to_portal(server):
     assert granted == []
 
 
-def test_visiting_race_grants_and_serves_page(server):
+def _req_path(port, path, **kw):
+    return _req(port, "race", path, **kw)
+
+
+@pytest.mark.parametrize("path", ["/", "/checkin", "/checkin?x=1"])
+def test_welcome_comes_first_without_internet(server, path):
     port, granted = server
-    status, headers, body = _get(port, "race")
-    assert status == 200 and b"You're connected" in body
-    assert headers["Content-Type"].startswith("text/html")
-    assert granted == ["127.0.0.1"]
+    status, headers, body = _req_path(port, path)
+    assert status == 200 and b"Welcome to" in body and b"Continue" in body
+    assert f'name="next" value="{path}"'.encode() in body
+    assert headers["Cache-Control"] == "no-store" and granted == []
+
+
+def test_continue_grants_then_goes_to_the_page(server):
+    port, granted = server
+    status, headers, _ = _req_path(port, "/portal/continue", method="POST", data=b"next=%2Fcheckin")
+    assert status == 303 and headers["Location"] == "/checkin" and granted == ["127.0.0.1"]
+    status, _, body = _req_path(port, "/checkin")
+    assert status == 200 and b"Welcome to" not in body
+
+
+def test_get_continue_does_not_grant(server):
+    port, granted = server
+    status, headers, _ = _req_path(port, "/portal/continue")
+    assert status == 303 and headers["Location"] == "/" and granted == []
+
+
+def test_continue_refuses_big_forms(server):
+    port, granted = server
+    assert _req_path(port, "/portal/continue", method="POST", data=b"x" * 5000)[0] == 413
+    assert granted == []
+
+
+@pytest.mark.parametrize("value,expected", [
+    ("/checkin?a=1", "/checkin?a=1"), ("", "/"), ("//evil.com", "/"), ("https://evil.com", "/"),
+    ("/\\evil.com", "/"), ("/a\r\nX: y", "/"), ("/" + "a" * 600, "/"),
+])
+def test_safe_next(value, expected):
+    assert portal.safe_next(value) == expected
+
+
+def test_welcome_page_escapes():
+    cfg = portal.Config.from_env({"PORTAL_TITLE": "<b>"})
+    body = portal.welcome_page(cfg, '/"><script>').decode()
+    assert "<b>" not in body and "<script>" not in body
+
+
+def test_failed_grant_still_reaches_the_races(monkeypatch, app_server):
+    srv, _ = _portal_with_app(monkeypatch, app_server, HOTSPOT_ENV)
+    monkeypatch.setattr(portal, "grant_access", lambda cfg, client: False)
+    try:
+        port = srv.server_address[1]
+        status, _, body = _req_path(port, "/portal/continue", method="POST", data=b"next=/")
+        assert status == 200 and b"couldn't be turned on" in body
+        assert _req_path(port, "/")[2] == b"app GET /"
+    finally:
+        srv.shutdown()
+
+
+@pytest.mark.parametrize("path", ["/kiosk", "/overlay", "/audio", "/race/3", "/admin"])
+def test_tools_load_directly(monkeypatch, app_server, path):
+    srv, granted = _portal_with_app(monkeypatch, app_server, HOTSPOT_ENV)
+    try:
+        assert _req_path(srv.server_address[1], path)[2] == f"app GET {path}".encode()
+        assert granted == ["127.0.0.1"]
+    finally:
+        srv.shutdown()
+
+
+@pytest.mark.parametrize("path", ["/api/live", "/static/live.js", "/raceday"])
+def test_background_requests_do_not_grant(monkeypatch, app_server, path):
+    srv, granted = _portal_with_app(monkeypatch, app_server, HOTSPOT_ENV)
+    try:
+        assert _req_path(srv.server_address[1], path)[2] == f"app GET {path}".encode()
+        assert granted == []
+    finally:
+        srv.shutdown()
+
+
+def test_fqdn_is_the_event_host():
+    cfg = portal.Config.from_env({"PORTAL_FQDN": "race.rcracehq.com"})
+    assert portal.decide(cfg, "race.rcracehq.com", "10.77.0.50") == "portal"
+    assert portal.decide(cfg, "www.rcracehq.com", "10.77.0.50") == "redirect"
+    assert cfg.portal_url == "http://race/" and cfg.typed_url == "http://race.rcracehq.com/"
+
+
+def test_is_allowed_asks_nft():
+    seen = []
+
+    def run(argv, **_):
+        seen.append(argv)
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    assert portal.is_allowed(CFG, "10.77.0.60", run=run)
+    assert seen == [["nft", "get", "element", "inet", "race_portal", "allowed", "{ 10.77.0.60 }"]]
+    assert not portal.is_allowed(CFG, "192.168.0.2", run=run) and len(seen) == 1
 
 
 def test_head_has_no_body(server):
@@ -283,6 +374,7 @@ def _req(port, host, path="/", method="GET", data=None, headers=None):
 def test_race_serves_the_app_on_port_80(monkeypatch, app_server):
     srv, granted = _portal_with_app(monkeypatch, app_server, HOTSPOT_ENV)
     try:
+        granted.append("127.0.0.1")  # already tapped Continue
         status, headers, body = _req(srv.server_address[1], "race", "/checkin?x=1")
         assert status == 200 and body == b"app GET /checkin?x=1"
         assert headers.get_all("Set-Cookie") == ["a=1", "b=2"]
@@ -307,7 +399,8 @@ def test_probes_still_go_to_portal_not_app(monkeypatch, app_server):
 
 
 def test_client_cannot_choose_the_forwarded_address(monkeypatch, app_server):
-    srv, _ = _portal_with_app(monkeypatch, app_server, HOTSPOT_ENV)
+    srv, granted = _portal_with_app(monkeypatch, app_server, HOTSPOT_ENV)
+    granted.append("127.0.0.1")
     try:
         _req(srv.server_address[1], "race", headers={"X-Forwarded-For": "6.6.6.6",
                                                      "X-Real-IP": "6.6.6.6"})
@@ -351,7 +444,8 @@ def test_live_stream_is_passed_through(monkeypatch, app_server):
 
 
 def test_head_through_proxy_has_no_body(monkeypatch, app_server):
-    srv, _ = _portal_with_app(monkeypatch, app_server, HOTSPOT_ENV)
+    srv, granted = _portal_with_app(monkeypatch, app_server, HOTSPOT_ENV)
+    granted.append("127.0.0.1")
     try:
         status, _, body = _req(srv.server_address[1], "race", method="HEAD")
         assert status == 200 and body == b""
@@ -420,7 +514,7 @@ def test_one_grant_for_many_requests(monkeypatch, app_server):
     srv = ThreadingHTTPServer(("127.0.0.1", 0), portal.make_handler(cfg))
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     try:
-        for path in ("/", "/static/live.js", "/checkin"):
+        for path in ("/kiosk", "/static/live.js", "/kiosk/status"):
             _req(srv.server_address[1], "race", path)
         assert calls == ["127.0.0.1"]
     finally:

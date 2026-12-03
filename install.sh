@@ -107,6 +107,9 @@ readonly AP_DHCP_START="10.77.0.50"
 readonly AP_DHCP_END="10.77.0.250"
 readonly AP_HOSTNAME="race"
 readonly AP_DOMAIN="lan"
+# A full name too: phone browsers search for the single word "race". It only
+# exists in the Pi's own DNS.
+readonly AP_FQDN="race.rcracehq.com"
 readonly PORTAL_PORT=80
 
 # ── Small SPI LCD (--lcd) ────────────────────────────────────────────────────
@@ -695,6 +698,9 @@ domain=${AP_DOMAIN}
 local=/${AP_DOMAIN}/
 address=/${AP_HOSTNAME}/${AP_ADDRESS}
 address=/${AP_HOSTNAME}.${AP_DOMAIN}/${AP_ADDRESS}
+# local= too, so IPv6 lookups of the name aren't sent upstream (NXDOMAIN there).
+local=/${AP_FQDN}/
+address=/${AP_FQDN}/${AP_ADDRESS}
 
 # DHCP
 dhcp-authoritative
@@ -732,7 +738,7 @@ EOF
         ss -lnup '( sport = :53 or sport = :67 )' >&2 || true
         die "dnsmasq failed to start (details above)."
     fi
-    ok "dnsmasq: DHCP ${AP_DHCP_START}-${AP_DHCP_END}, http://${AP_HOSTNAME}/ -> ${AP_ADDRESS}"
+    ok "dnsmasq: DHCP ${AP_DHCP_START}-${AP_DHCP_END}, http://${AP_HOSTNAME}/ and http://${AP_FQDN}/ -> ${AP_ADDRESS}"
 }
 
 setup_portal_firewall() {
@@ -752,7 +758,7 @@ table inet race_portal
 delete table inet race_portal
 
 table inet race_portal {
-	# Phones that opened http://${AP_HOSTNAME}/ (added by race-portal).
+	# Phones that tapped Continue on the welcome page (added by race-portal).
 	set allowed {
 		type ipv4_addr
 		flags timeout
@@ -848,6 +854,7 @@ Environment=PORTAL_LISTEN=0.0.0.0
 Environment=PORTAL_PORT=${PORTAL_PORT}
 Environment=PORTAL_HOSTNAME=${AP_HOSTNAME}
 Environment=PORTAL_DOMAIN=${AP_DOMAIN}
+Environment=PORTAL_FQDN=${AP_FQDN}
 Environment=PORTAL_TIMEOUT=12h
 Environment=PORTAL_APP_PORT=${APP_PORT}
 Environment="PORTAL_TITLE=${AP_SSID}"
@@ -1318,9 +1325,9 @@ setup_status_screen() {
     local lcd_wait=0
     grep -qsxF "$LCD_BEGIN" "$(lcd_boot_dir 2>/dev/null)/config.txt" && lcd_wait=$LCD_WAIT_S
 
-    # Pillow + fonts draw the colour dashboard; without a framebuffer the
+    # Pillow + fonts draw the colour dashboard (qrcode: its scan-me code); without a framebuffer the
     # script falls back to coloured console text.
-    apt_install python3-pil fonts-dejavu-core
+    apt_install python3-pil python3-qrcode fonts-dejavu-core
 
     local script
     script=$(mktemp)
@@ -1340,6 +1347,7 @@ Environment=STATUS_APP_PORT=${APP_PORT}
 Environment=STATUS_WIRED_IF=${WIRED_IF}
 Environment=STATUS_WIFI_IF=${WIFI_IF}
 Environment=STATUS_STATE_FILE=${STATE_FILE}
+Environment=STATUS_RACE_URL=http://${AP_FQDN}/
 Environment=STATUS_LCD_WAIT=${lcd_wait}
 ExecStart=/usr/bin/python3 -I /usr/local/sbin/lapcounter-status
 StandardInput=null
@@ -1425,7 +1433,7 @@ print_summary() {
     printf '  Image:        %s\n' "$IMAGE_REF"
     printf '  Wired side:   http://%s.local/   (or http://%s/)\n' "$host" "${wired_ip:-<pi address>}"
     if [[ $WITH_AP -eq 1 ]]; then
-        printf '  Event Wi-Fi:  join "%s", then open http://%s/  (/checkin, /kiosk)\n' "$AP_SSID" "$AP_HOSTNAME"
+        printf '  Event Wi-Fi:  join "%s", then open http://%s/  (/checkin, /kiosk)\n' "$AP_SSID" "$AP_FQDN"
     fi
     printf '  Pair a club:  open the app -> Settings -> Link, enter the code from RC Race HQ\n'
     printf '  Learn a car:  openstint-learn <transponder number>\n'

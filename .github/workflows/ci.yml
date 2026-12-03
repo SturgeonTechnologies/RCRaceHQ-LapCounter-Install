@@ -22,7 +22,7 @@ jobs:
         run: shellcheck install.sh
       - name: Helper tests
         run: |
-          pip install pytest pyzmq
+          pip install pytest pyzmq pillow qrcode
           python -m pytest tests -q
       - name: --help works
         run: bash install.sh --help | grep -q 'Usage\|Options'

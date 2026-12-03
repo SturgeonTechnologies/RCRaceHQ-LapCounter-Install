@@ -43,6 +43,8 @@ WIFI_IF = os.environ.get("STATUS_WIFI_IF", "wlan0")
 STATE_FILE = os.environ.get("STATUS_STATE_FILE", "/etc/lapcounter-install.conf")
 LEASES = os.environ.get("STATUS_LEASES", "/var/lib/misc/dnsmasq.leases")
 INTERVAL_S = float(os.environ.get("STATUS_INTERVAL_S", "2"))
+RACE_URL = os.environ.get("STATUS_RACE_URL", "http://race.rcracehq.com/")
+RACE_NAME = RACE_URL.split("//")[-1].strip("/")  # as people type it
 SYS = pathlib.Path(os.environ.get("STATUS_SYS", "/sys"))
 
 # RTL2832U-based dongles (RTL-SDR Blog v3/v4 and generic DVB-T sticks).
@@ -240,7 +242,7 @@ def render(st: State, width: int = 40) -> list[str]:
         ssid = st.ssid or "event Wi-Fi"
         lines.append(f"Wi-Fi  {ssid}")
         if st.wifi_up:
-            lines.append(f"       http://race/  {st.wifi_clients} joined")
+            lines.append(f"       {RACE_NAME}  {st.wifi_clients} joined")
         else:
             lines.append("       DOWN")
     else:
@@ -373,7 +375,7 @@ def draw_screen(st: State, now: float | None = None):
         _dot(d, 20, 127, OKC if st.wifi_up else BAD)
         d.text((38, 121), _fit(d, st.ssid or "Event Wi-Fi", _font(15, bold=True), 190),
                font=_font(15, bold=True), fill=TEXT)
-        sub = f"http://race/ · {st.wifi_clients} joined" if st.wifi_up else "Wi-Fi DOWN"
+        sub = f"{RACE_NAME} · {st.wifi_clients} joined" if st.wifi_up else "Wi-Fi DOWN"
         d.text((38, 142), sub, font=small, fill=DIM if st.wifi_up else BAD)
     else:
         _dot(d, 20, 127, DIM)
@@ -453,6 +455,44 @@ def _total(ms) -> str:
     return f"{int(s // 60)}:{s % 60:04.1f}"
 
 
+QR_CACHE: dict[int, object] = {}
+
+
+def qr_image(size: int):
+    """RACE_URL as a QR code about `size` pixels square (whole pixels per
+    module, so it stays sharp). None without python3-qrcode."""
+    if size not in QR_CACHE:
+        try:
+            import qrcode
+        except ImportError:
+            return None
+        from PIL import Image
+        qr = qrcode.QRCode(border=4, error_correction=qrcode.constants.ERROR_CORRECT_M)
+        qr.add_data(RACE_URL)
+        grid = qr.get_matrix()
+        n = len(grid)
+        img = Image.new("L", (n, n))
+        img.putdata([0 if cell else 255 for row in grid for cell in row])
+        k = max(1, size // n)
+        QR_CACHE[size] = img.resize((n * k, n * k), Image.NEAREST).convert("RGB")
+    return QR_CACHE[size]
+
+
+def draw_qr(img, d, cx: int, cy: int, size: int, st: State, k: float) -> None:
+    """Scan-me block centred on (cx, cy): join line, QR code, typed address."""
+    qr = qr_image(size)
+    if qr is None:
+        return
+    x, y = cx - qr.width // 2, cy - qr.height // 2
+    img.paste(qr, (x, y))
+    d.text((cx, y - int(10 * k)), f"1. Join {st.ssid or 'the event Wi-Fi'}",
+           font=_font(int(18 * k), bold=True), fill=TEXT, anchor="md")
+    d.text((cx, y + qr.height + int(10 * k)), "2. Scan, or type",
+           font=_font(int(18 * k), bold=True), fill=TEXT, anchor="ma")
+    d.text((cx, y + qr.height + int(34 * k)), RACE_NAME,
+           font=_font(int(18 * k)), fill=DIM, anchor="ma")
+
+
 def status_strip(st: State) -> list[tuple[str, tuple]]:
     """The bottom strip as (text, colour) pieces: network, Wi-Fi, RF, health."""
     if st.wired_ip:
@@ -526,8 +566,17 @@ def draw_hdmi(st: State, w: int = 1280, h: int = 720, now: float | None = None):
     strip = px(44)
     body_top, body_bot = top + px(16), h - strip - px(12)
     standings = (race or {}).get("standings") or []
+    # The QR code gives way to the standings from the countdown to the finish.
+    show_qr = (st.wifi_up and (race or {}).get("phase") not in ("countdown", "running", "finishing")
+               and qr_image(px(280 if not standings else 220)) is not None)
+    tw = w  # table width
+    if show_qr and not standings:
+        draw_qr(img, d, w // 2, (body_top + body_bot) // 2 + px(40), px(280), st, k)
+    elif show_qr:
+        tw = w - px(280)
+        draw_qr(img, d, w - px(145), (body_top + body_bot) // 2, px(220), st, k)
     if not standings:
-        d.text((w // 2, (body_top + body_bot) // 2),
+        d.text((w // 2, body_top + px(40) if show_qr else (body_top + body_bot) // 2),
                "Waiting for the next heat" if not race else "No racers on the grid",
                font=_font(px(40)), fill=DIM, anchor="mm")
     else:
@@ -538,22 +587,23 @@ def draw_hdmi(st: State, w: int = 1280, h: int = 720, now: float | None = None):
         row_h = min(px(72), (body_bot - body_top - hdr_h) // max(len(rows), 1))
         hfont = _font(px(18), bold=True)
         for name, fx, al in cols:
-            d.text((int(w * fx), body_top + hdr_h // 2), name, font=hfont, fill=DIM,
+            d.text((int(tw * fx), body_top + hdr_h // 2), name, font=hfont, fill=DIM,
                    anchor="lm" if al == "l" else "rm")
         rfont = _font(int(row_h * 0.5), bold=True)
-        nfont = _font(int(row_h * 0.5), mono=True)
+        nfont = _font(min(int(row_h * 0.5), int(tw * 0.024)) if tw < w else int(row_h * 0.5),
+                      mono=True)
         best = min((r.get("bestLapMs") for r in rows if r.get("bestLapMs")), default=None)
         racing = race.get("phase") in ("running", "finishing", "finished")
         for i, r in enumerate(rows):
             y0 = body_top + hdr_h + i * row_h
             if i % 2 == 0:
-                d.rectangle((px(12), y0, w - px(12), y0 + row_h - px(4)), fill=CARD)
+                d.rectangle((px(12), y0, tw - px(12), y0 + row_h - px(4)), fill=CARD)
             yc = y0 + (row_h - px(4)) // 2
             pos = r.get("place") or (i + 1 if racing else r.get("grid") or i + 1)
-            d.text((int(w * 0.03), yc), str(pos), font=rfont,
+            d.text((int(tw * 0.03), yc), str(pos), font=rfont,
                    fill=BRAND if pos == 1 and racing else TEXT, anchor="lm")
             name = r.get("racerName") or str(r.get("transponder") or "?")
-            d.text((int(w * 0.10), yc), _fit(d, name, rfont, int(w * 0.42)), font=rfont,
+            d.text((int(tw * 0.10), yc), _fit(d, name, rfont, int(tw * 0.42)), font=rfont,
                    fill=TEXT, anchor="lm")
             if racing:
                 cells = [(0.60, str(r.get("laps") or 0), TEXT),
@@ -562,9 +612,9 @@ def draw_hdmi(st: State, w: int = 1280, h: int = 720, now: float | None = None):
                          (0.97, _laptime(r.get("bestLapMs")),
                           OKC if best and r.get("bestLapMs") == best else TEXT)]
                 for fx, txt, c in cells:
-                    d.text((int(w * fx), yc), txt, font=nfont, fill=c, anchor="rm")
+                    d.text((int(tw * fx), yc), txt, font=nfont, fill=c, anchor="rm")
         if len(standings) > len(rows):
-            d.text((w - px(16), body_bot), f"+{len(standings) - len(rows)} more",
+            d.text((tw - px(16), body_bot), f"+{len(standings) - len(rows)} more",
                    font=_font(px(16)), fill=DIM, anchor="rd")
 
     # Bottom strip: small network + health line.
