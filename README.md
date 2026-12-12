@@ -47,6 +47,9 @@ curl -fsSL https://www.rcracehq.com/lapcounter/install.sh \
 | `--no-screen` | status screen on | Leave the console (tty1) as a login prompt instead of the status screen. |
 | `--lcd MODEL` | left as is | Set up a small SPI LCD on the GPIO header: `waveshare35a` (Waveshare / SpotPear 3.5" RPi LCD (A), incl. V3). `none` removes one set up earlier. Reboot once afterwards. See [Small LCD](#small-lcd). |
 | `--lcd-rotate DEG` | `270` | LCD rotation: `0`, `90`, `180` or `270`. |
+| `--no-tv` | TV page on | Give TVs on the event Wi-Fi the welcome page like phones. Normally `http://race/tv` (and `http://10.77.0.1/tv`) opens straight away so TV screens and [display Pis](#tv-displays) just work. Kept on re-runs; `--tv` turns it back on. |
+| `--display` | — | Set up **this** Pi as a [TV display](#tv-displays) instead of a lap counter. |
+| `--tv-host HOST` | `10.77.0.1` | With `--display`: the lap counter to show. The default is the lap counter's address on its own event Wi-Fi. |
 
 **Freshly imaged Pi?** It usually runs its automatic updates in the first
 10-15 minutes after booting. The installer checks for that first and stops
@@ -64,6 +67,33 @@ first run takes about 5-10 minutes on a Pi 4.
 After it finishes: open `http://<hostname>.local/` from the wired side, or join
 the **RC Race Event** Wi-Fi, tap **Continue** on the welcome page, or open `http://race.rcracehq.com`. On the Pi,
 `journalctl -u openstint -f` shows decoder `S` lines every second.
+
+## TV displays
+
+The lap counter's own HDMI port shows the [status screen](#status-screen). For
+more screens around the track, any TV with a browser can open
+`http://race/tv` on the event Wi-Fi (tap the screen or press OK once for sound).
+
+For a screen that just works, plug a **second Pi** into the TV (Pi 4 2 GB or
+Pi 5; a Pi Zero 2 W is too slow for Chromium). Image it with Raspberry Pi OS
+(Lite is fine, 64- or 32-bit, Bookworm or Trixie), connect it to your home
+network once, and run:
+
+```bash
+curl -fsSL https://www.rcracehq.com/lapcounter/install.sh | sudo bash -s -- --display
+```
+
+It installs Chromium and [cage](https://github.com/cage-kiosk/cage) and saves
+the event Wi-Fi (same `--ssid` / `--passphrase` options as the lap counter).
+From then on it boots straight to `http://10.77.0.1/tv`, full screen, with
+race audio playing through the TV with no tap needed, and never blanks the
+screen. It waits on a black screen until the lap counter answers, and reloads
+by itself if the lap counter restarts. At the track you only power it on.
+
+- Wired instead of the event Wi-Fi: `--display --no-ap --tv-host <lap-counter>.local`
+- Update: run the same one-liner again. A display Pi stays a display
+  (`/etc/lapcounter-display.conf`), even without `--display`.
+- Logs: `journalctl -u lapcounter-tv -f`
 
 ## Status screen
 
@@ -163,7 +193,7 @@ Parts list, loop wiring and an ASCII schematic: [docs/hardware.md](docs/hardware
 | web | container `lapcounter-web-1` (gunicorn) | 127.0.0.1:8080 (Pi only; use :80) | same DB |
 | pa (Pi audio jack) | container `lapcounter-pa-1`, only if the Pi has sound and the build has it | — | plays race audio on the 3.5 mm jack + HDMI when switched on from Admin → Race audio |
 | Event hotspot | NetworkManager `race-hotspot`, `race-portal-firewall.service` | — | — |
-| Captive portal | `race-portal.service` | :80 | welcome page (Continue turns on internet for 12 h), then the app at `http://race.rcracehq.com/`, `http://race/` and `http://<pi>.local/` |
+| Captive portal | `race-portal.service` | :80 | welcome page (Continue turns on internet for 12 h), then the app at `http://race.rcracehq.com/`, `http://race/` and `http://<pi>.local/`. Staff and display pages (`/kiosk`, `/overlay`, `/tv`, ...) skip the welcome page. |
 | DHCP/DNS | `dnsmasq` (`/etc/dnsmasq.d/race-dns.conf`) | 53, 67 on `wlan0` | |
 
 ## OpenStint
