@@ -308,3 +308,38 @@ def test_no_qr_without_event_wifi():
 def test_hdmi_draws_without_qrcode_package(monkeypatch):
     monkeypatch.setitem(sys.modules, "qrcode", None)
     assert not _has_qr(healthy(race=None, wifi_on=True, wifi_up=True))
+
+
+EVENT = {"eventId": "ev1", "title": "Fall Series #3", "eventUrl": "https://nctracing.com/events/ev1"}
+
+
+def test_qr_opens_the_event_page_once_an_event_is_checked_out():
+    assert ls.qr_target(healthy()) == ls.RACE_URL
+    assert ls.qr_target(healthy(event=EVENT)) == EVENT["eventUrl"]
+
+
+def test_event_qr_shows_without_event_wifi():
+    pytest.importorskip("qrcode")
+    assert _has_qr(healthy(race=None, wifi_on=False, wifi_up=False, event=EVENT))
+    assert not _has_qr(healthy(race={**TWELVE, "phase": "running"}, event=EVENT))
+
+
+def test_qr_block_no_longer_spells_out_the_pi_address(monkeypatch):
+    pytest.importorskip("qrcode")
+    said = []
+    from PIL import ImageDraw
+    orig = ImageDraw.ImageDraw.text
+    monkeypatch.setattr(ImageDraw.ImageDraw, "text", lambda self, xy, txt, *a, **kw: (said.append(txt), orig(self, xy, txt, *a, **kw))[1])
+    for st in (healthy(race=None), healthy(race=None, event=EVENT)):
+        said.clear()
+        ls.QR_CACHE.clear()
+        ls.draw_hdmi(st, 1280, 720, now=0)
+        assert not any(ls.RACE_NAME in str(x) for x in said)
+    assert "Scan to view event" in said and "Fall Series #3" in said
+
+
+def test_collect_keeps_only_http_event_links(monkeypatch):
+    answers = {"/healthz": {"ok": True}, "/api/live": {}, "/api/race/current": {"phase": None}}
+    for ev, kept in ((EVENT, True), ({**EVENT, "eventUrl": "javascript:x"}, False), (None, False)):
+        monkeypatch.setattr(ls, "get_json", lambda path, ev=ev: {"event": ev} if path == "/api/event/current" else answers.get(path))
+        assert (ls.collect().event is not None) is kept
