@@ -44,10 +44,28 @@
 #                        Leave it off to keep whatever is set up now. Needs a
 #                        reboot the first time.
 #   --lcd-rotate DEG     LCD rotation: 0, 90, 180 or 270 (default: 270)
+#   --no-tv              Turn off the TV page shortcut. Normally TVs and display
+#                        Pis that open http://race/tv on the event Wi-Fi go
+#                        straight to it, with no welcome page. Kept on re-runs;
+#                        --tv turns it back on.
+#
+# TV display Pi (a second Pi on a TV's HDMI, showing the race all day):
+#   --display            Make THIS Pi a TV display instead of a lap counter: it
+#                        joins the event Wi-Fi and boots full screen to the lap
+#                        counter's /tv page with sound on. Any 64- or 32-bit
+#                        Raspberry Pi OS Bookworm/Trixie (Lite is fine).
+#                        Re-running the installer on it keeps it a display.
+#   --tv-host HOST       Lap counter to show (default: 10.77.0.1, the lap
+#                        counter's own address on its event Wi-Fi)
+#   --ssid / --passphrase / --country  The event Wi-Fi to join (same defaults)
+#   --no-ap              Don't join the event Wi-Fi; use the network the Pi is
+#                        already on (wired). Then set --tv-host to the lap
+#                        counter's wired address or <hostname>.local.
 #   -h, --help           Show this help.
 #
 # Pass options through the pipe with "bash -s --":
 #   curl -fsSL .../install.sh | sudo bash -s -- --no-ap sha-1a2b3c4
+#   curl -fsSL .../install.sh | sudo bash -s -- --display
 #
 # Environment (optional):
 #   INSTALL_REF          Branch/tag/commit of this repo to fetch helper files
@@ -146,8 +164,14 @@ AP_COUNTRY="US"
 LCD_MODEL=""          # "" = leave as is, none = remove, else a model below
 LCD_ROTATE=270
 
+TV=""                 # "" = leave as is (on for a new install), on, off
+DISPLAY_MODE=0        # 1 = set this Pi up as a TV display (--display)
+TV_HOST=""            # display: lap counter to show ("" = AP_ADDRESS)
+
 readonly LOG_FILE="/var/log/lapcounter-install.log"
 readonly STATE_FILE="/etc/lapcounter-install.conf"
+readonly DISPLAY_STATE_FILE="/etc/lapcounter-display.conf"
+readonly DISPLAY_CON="race-display"
 
 # ════════════════════════════════════════════════════════════════════════════
 #  Helpers
@@ -248,6 +272,10 @@ parse_args() {
             --country)     AP_COUNTRY=${2:?--country needs a value}; shift ;;
             --lcd)         LCD_MODEL=${2:?--lcd needs a model (see --help)}; shift ;;
             --lcd-rotate)  LCD_ROTATE=${2:?--lcd-rotate needs 0, 90, 180 or 270}; shift ;;
+            --tv)          TV=on ;;
+            --no-tv)       TV=off ;;
+            --display)     DISPLAY_MODE=1 ;;
+            --tv-host)     TV_HOST=${2:?--tv-host needs a host or IP}; DISPLAY_MODE=1; shift ;;
             -*)            die "Unknown option: $1 (see --help)" ;;
             *)
                 [[ $tag_set -eq 0 ]] || die "Only one image tag, please (got '$TAG' and '$1')"
@@ -272,6 +300,28 @@ parse_args() {
     [[ -z $LCD_MODEL || $LCD_MODEL == none ]] || lcd_profile "$LCD_MODEL" \
         || die "--lcd '$LCD_MODEL' isn't a known screen. Known: $LCD_MODELS (or none)"
     [[ $LCD_ROTATE =~ ^(0|90|180|270)$ ]] || die "--lcd-rotate must be 0, 90, 180 or 270"
+    [[ -z $TV_HOST || $TV_HOST =~ ^[A-Za-z0-9]([A-Za-z0-9.-]{0,252})(:[0-9]{1,5})?$ ]] \
+        || die "--tv-host must be a host name or IP (optionally :port), like 10.77.0.1 or racepi.local"
+
+    load_saved_options
+}
+
+# Read a KEY=value line from one of our state files (never sourced).
+state_value() { [[ -r $1 ]] && sed -n "s/^$2=//p" "$1" | tail -1 || true; }
+
+# Options a re-run keeps without having to repeat them.
+load_saved_options() {
+    # A Pi set up with --display stays a display when the plain one-liner runs.
+    if [[ -f $DISPLAY_STATE_FILE ]]; then
+        [[ $DISPLAY_MODE -eq 1 ]] || info "This Pi is a TV display (${DISPLAY_STATE_FILE}); updating it as one."
+        DISPLAY_MODE=1
+        [[ -n $TV_HOST ]] || TV_HOST=$(state_value "$DISPLAY_STATE_FILE" TV_HOST)
+    fi
+    if [[ -z $TV ]]; then
+        TV=$(state_value "$STATE_FILE" TV)
+        [[ $TV == off ]] || TV=on
+    fi
+    [[ -n $TV_HOST ]] || TV_HOST=$AP_ADDRESS
 }
 
 # ════════════════════════════════════════════════════════════════════════════
@@ -858,6 +908,7 @@ Environment=PORTAL_FQDN=${AP_FQDN}
 Environment=PORTAL_TIMEOUT=12h
 Environment=PORTAL_APP_PORT=${APP_PORT}
 Environment="PORTAL_TITLE=${AP_SSID}"
+Environment=PORTAL_TV=$([[ $TV == off ]] && echo 0 || echo 1)
 ExecStart=/usr/bin/python3 -I /usr/local/sbin/race-portal
 Restart=always
 RestartSec=2
@@ -1420,6 +1471,7 @@ EVENT_WIFI=$([[ $WITH_AP -eq 1 ]] && echo on || echo off)
 SSID=${AP_SSID}
 INSTALL_REF=${INSTALL_REF}
 LCD=${lcd_state}
+TV=${TV}
 EOF
     return $failed
 }
@@ -1434,6 +1486,9 @@ print_summary() {
     printf '  Wired side:   http://%s.local/   (or http://%s/)\n' "$host" "${wired_ip:-<pi address>}"
     if [[ $WITH_AP -eq 1 ]]; then
         printf '  Event Wi-Fi:  join "%s", then open http://%s/  (/checkin, /kiosk)\n' "$AP_SSID" "$AP_FQDN"
+        if [[ $TV != off ]]; then
+            printf '  TV screens:   http://%s/tv, or a display Pi:  ... | sudo bash -s -- --display\n' "$AP_ADDRESS"
+        fi
     fi
     printf '  Pair a club:  open the app -> Settings -> Link, enter the code from RC Race HQ\n'
     printf '  Learn a car:  openstint-learn <transponder number>\n'
@@ -1448,11 +1503,216 @@ print_summary() {
 }
 
 # ════════════════════════════════════════════════════════════════════════════
+#  TV display Pi (--display)
+# ════════════════════════════════════════════════════════════════════════════
+#
+# A second Pi plugged into a TV: it joins the event Wi-Fi and boots straight to
+# the lap counter's /tv page, full screen, with sound allowed (no "tap once").
+# cage is a one-window Wayland compositor: no desktop, nothing to close.
+
+readonly TV_UNIT=/etc/systemd/system/lapcounter-tv.service
+readonly TV_LAUNCHER=/usr/local/sbin/lapcounter-tv
+
+check_display_platform() {
+    case $(uname -m) in
+        aarch64|armv7l) ;;
+        *) die "A TV display needs a Raspberry Pi OS install (arm64 or armhf). This one is $(uname -m)." ;;
+    esac
+    # shellcheck source=/dev/null
+    . /etc/os-release
+    OS_ID=${ID:-}
+    OS_VERSION=${VERSION_ID:-0}
+    case $OS_ID in
+        debian|raspbian)
+            [[ ${OS_VERSION%%.*} -ge 12 ]] \
+                || die "Raspberry Pi OS / Debian $OS_VERSION is too old. Use Bookworm (12) or newer."
+            OS_ID=debian ;;
+        ubuntu) ;;
+        *) die "Unsupported OS '${PRETTY_NAME:-$OS_ID}'. Use Raspberry Pi OS Bookworm or Trixie." ;;
+    esac
+    ok "${PRETTY_NAME:-$OS_ID $OS_VERSION} on $(uname -m)"
+
+    if [[ -d $APP_DIR || -f /etc/systemd/system/race-portal.service ]]; then
+        die "This Pi is set up as a lap counter. A TV display needs its own Pi
+  (the lap counter's own HDMI already shows the race on its status screen)."
+    fi
+    curl -sS -m 10 -o /dev/null https://deb.debian.org/ 2>/dev/null \
+        || die "No internet. A display Pi downloads its browser once, so set it up on
+  your home network (wired or Wi-Fi) first; it joins the event Wi-Fi by itself later."
+    ok "Internet is up"
+}
+
+install_display_packages() {
+    apt_update
+    apt_install ca-certificates curl cage fonts-dejavu-core network-manager
+    if apt-cache show chromium >/dev/null 2>&1 && ! is_installed chromium-browser; then
+        apt_install chromium
+    else
+        apt_install chromium-browser
+    fi
+    systemctl enable --now --quiet NetworkManager.service
+    ok "cage + Chromium"
+}
+
+# Join the event Wi-Fi whenever it's in range: a saved profile with a higher
+# priority than home Wi-Fi. It isn't brought up now, so SSH over Wi-Fi stays up.
+setup_display_wifi() {
+    if [[ $WITH_AP -eq 0 ]]; then
+        if nmcli -t -f NAME connection show 2>/dev/null | grep -qx "$DISPLAY_CON"; then
+            nmcli connection delete "$DISPLAY_CON" >/dev/null
+        fi
+        info "Not joining the event Wi-Fi (--no-ap); using this Pi's own network."
+        return 0
+    fi
+    setup_wifi_country
+    local sec=()
+    if [[ -n $AP_PASSPHRASE ]]; then
+        sec=(wifi-sec.key-mgmt wpa-psk wifi-sec.psk "$AP_PASSPHRASE")
+    fi
+    nmcli connection delete "$DISPLAY_CON" >/dev/null 2>&1 || true
+    nmcli connection add type wifi ifname "$WIFI_IF" con-name "$DISPLAY_CON" ssid "$AP_SSID" \
+        connection.autoconnect yes connection.autoconnect-priority 100 \
+        ipv4.method auto ipv6.method ignore "${sec[@]}" >/dev/null
+    ok "Joins \"$AP_SSID\" by itself whenever it's in range"
+}
+
+setup_display_kiosk() {
+    local url="http://${TV_HOST}/tv"
+
+    write_file "$TV_LAUNCHER" 0755 <<'EOF' || true
+#!/bin/bash
+# Managed by RC Race HQ install.sh (--display). Runs inside cage.
+# Waits for the lap counter, opens its TV page full screen, and starts over if
+# the lap counter goes away and comes back (so the screen never sticks on an
+# error page). Exiting ends cage; systemd starts it again.
+url=$1
+browser=$(command -v chromium || command -v chromium-browser)
+up() { curl -fs -m 4 -o /dev/null "$url"; }
+until up; do sleep 3; done
+"$browser" --kiosk --incognito --noerrdialogs --disable-infobars \
+    --disable-session-crashed-bubble --disable-features=Translate \
+    --check-for-update-interval=31536000 --no-first-run \
+    --ozone-platform=wayland --autoplay-policy=no-user-gesture-required \
+    --user-data-dir="${XDG_RUNTIME_DIR:-/tmp}/lapcounter-tv" "$url" &
+pid=$!
+down=0
+while kill -0 "$pid" 2>/dev/null; do
+    sleep 5
+    if up; then
+        if [[ $down -ge 2 ]]; then kill "$pid"; exit 1; fi
+        down=0
+    else
+        down=$((down + 1))
+    fi
+done
+exit 1
+EOF
+
+    write_file /etc/pam.d/lapcounter-tv 0644 <<'EOF' || true
+# Managed by RC Race HQ install.sh: login session for the TV display (cage).
+auth     required pam_unix.so nullok
+account  required pam_unix.so
+session  required pam_unix.so
+session  required pam_systemd.so
+EOF
+
+    usermod -aG video,render,input,audio "$TARGET_USER"
+
+    write_file "$TV_UNIT" 0644 <<EOF || true
+# Managed by RC Race HQ install.sh (--display).
+[Unit]
+Description=RC Race HQ TV display (${url})
+After=systemd-user-sessions.service plymouth-quit-wait.service network-online.target
+Wants=network-online.target
+Conflicts=getty@tty1.service
+
+[Service]
+User=${TARGET_USER}
+PAMName=lapcounter-tv
+TTYPath=/dev/tty1
+TTYReset=yes
+TTYVHangup=yes
+TTYVTDisallocate=yes
+StandardInput=tty-fail
+StandardOutput=journal
+StandardError=journal
+UtmpIdentifier=tty1
+UtmpMode=user
+ExecStart=/usr/bin/cage -d -s -- ${TV_LAUNCHER} ${url}
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+    # A desktop image's login screen would fight cage for the HDMI output.
+    if systemctl is-enabled --quiet display-manager.service 2>/dev/null; then
+        systemctl disable --quiet display-manager.service || true
+        systemctl set-default multi-user.target >/dev/null
+        warn "Turned off the desktop login screen; this Pi now boots straight to the TV page."
+    fi
+
+    # No console blanking (cage itself never blanks the screen).
+    local cmdline
+    for cmdline in /boot/firmware/cmdline.txt /boot/cmdline.txt; do
+        [[ -f $cmdline ]] || continue
+        grep -qw 'consoleblank=0' "$cmdline" || sed -i '1s/$/ consoleblank=0/' "$cmdline"
+        break
+    done
+
+    systemctl daemon-reload
+    systemctl disable --quiet getty@tty1.service 2>/dev/null || true
+    systemctl enable --quiet lapcounter-tv.service
+    systemctl restart lapcounter-tv.service
+    ok "Boots full screen to ${url}, sound on"
+
+    write_file "$DISPLAY_STATE_FILE" 0644 <<EOF || true
+# Written by RC Race HQ install.sh on $(date -Is). Marks this Pi as a TV display.
+TV_HOST=${TV_HOST}
+EVENT_WIFI=$([[ $WITH_AP -eq 1 ]] && echo "$AP_SSID" || echo off)
+INSTALL_REF=${INSTALL_REF}
+EOF
+}
+
+display_main() {
+    step "Checks (TV display)"
+    check_user
+    touch "$LOG_FILE" && chmod 0640 "$LOG_FILE"
+    exec > >(tee -a "$LOG_FILE") 2>&1
+    printf '\n--- %s  install.sh %s ---\n' "$(date -Is)" "$*" >>"$LOG_FILE"
+    check_display_platform
+    check_apt
+
+    step "Packages"
+    install_display_packages
+
+    step "Event Wi-Fi"
+    setup_display_wifi
+
+    step "TV page"
+    setup_display_kiosk
+
+    printf '\n%s== TV display set up ==%s\n' "$C_BOLD$C_GREEN" "$C_OFF"
+    printf '  Shows:     http://%s/tv  (waits on a black screen until the lap counter answers)\n' "$TV_HOST"
+    if [[ $WITH_AP -eq 1 ]]; then
+        printf '  Network:   joins "%s" by itself; power it on at the track\n' "$AP_SSID"
+    fi
+    printf '  Sound:     plays through the TV (HDMI) with no tap needed\n'
+    printf '  Logs:      journalctl -u lapcounter-tv -f\n'
+    printf '  Update:    run the same one-liner again (it stays a display)\n'
+}
+
+# ════════════════════════════════════════════════════════════════════════════
 #  Main
 # ════════════════════════════════════════════════════════════════════════════
 
 main() {
     parse_args "$@"
+    if [[ $DISPLAY_MODE -eq 1 ]]; then
+        display_main "$@"
+        return
+    fi
 
     step "Checks"
     check_user

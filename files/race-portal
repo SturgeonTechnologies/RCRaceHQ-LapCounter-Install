@@ -13,7 +13,7 @@ DNAT'd here by the race_portal nftables table. This server:
     out the uplink, and sends it on to the page it asked for.
   * serves everything else on the event hostname from the lap counter app, by
     proxying to 127.0.0.1:<app port>. Opening one of the staff and display pages
-    (kiosk, overlay, admin...) lets the client through with no welcome page.
+    (kiosk, overlay, tv, admin...) lets the client through with no welcome page.
 
 The event answers to http://race/ and, because browsers treat a single word as a
 search, to a full name too (PORTAL_FQDN, http://race.rcracehq.com/), which the
@@ -69,6 +69,7 @@ class Config:
     timeout: str
     title: str
     app_port: int  # 0 = no app, always serve the fallback page
+    tv: bool = True  # /tv (TV screens, display Pis) skips the welcome page
 
     @classmethod
     def from_env(cls, env: dict[str, str]) -> "Config":
@@ -91,6 +92,7 @@ class Config:
             timeout=env.get("PORTAL_TIMEOUT", "12h"),
             title=env.get("PORTAL_TITLE", "RC Race Event"),
             app_port=int(env.get("PORTAL_APP_PORT", "0")),
+            tv=env.get("PORTAL_TV", "1").lower() not in ("0", "off", "no", "false"),
         )
 
     @property
@@ -123,6 +125,9 @@ WELCOME_PATHS = frozenset({"/", "/checkin"})
 # Staff and display pages, opened on purpose: no welcome page, let through as is.
 TOOL_PATHS = ("/kiosk", "/overlay", "/audio", "/admin", "/events", "/race",
               "/transponders", "/settings", "/login", "/setup")
+# The TV page: a display Pi or smart TV opens it and stays there all day. On by
+# default (PORTAL_TV=0, install.sh --no-tv, gives it the welcome page instead).
+TV_PATHS = ("/tv",)
 
 
 def upstream_headers(headers, client: str) -> list[tuple[str, str]]:
@@ -223,8 +228,9 @@ def safe_next(value: str) -> str:
     return value
 
 
-def is_tool_page(path: str) -> bool:
-    return any(path == p or path.startswith(p + "/") for p in TOOL_PATHS)
+def is_tool_page(path: str, tv: bool = True) -> bool:
+    paths = TOOL_PATHS + TV_PATHS if tv else TOOL_PATHS
+    return any(path == p or path.startswith(p + "/") for p in paths)
 
 
 def grant_access(cfg: Config, client: str, run=subprocess.run) -> bool:
@@ -438,7 +444,7 @@ def make_handler(cfg: Config, grants: GrantCache | None = None):
                     self._continue(client)
                     return
                 viewing = self.command in ("GET", "HEAD")
-                if viewing and is_tool_page(path):
+                if viewing and is_tool_page(path, cfg.tv):
                     status = "online" if self._grant(client) else "offline"
                 else:
                     status = "online" if self._allowed(client) else "offline"

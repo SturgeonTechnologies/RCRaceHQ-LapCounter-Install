@@ -247,7 +247,7 @@ def test_failed_grant_still_reaches_the_races(monkeypatch, app_server):
         srv.shutdown()
 
 
-@pytest.mark.parametrize("path", ["/kiosk", "/overlay", "/audio", "/race/3", "/admin"])
+@pytest.mark.parametrize("path", ["/kiosk", "/overlay", "/audio", "/race/3", "/admin", "/tv"])
 def test_tools_load_directly(monkeypatch, app_server, path):
     srv, granted = _portal_with_app(monkeypatch, app_server, HOTSPOT_ENV)
     try:
@@ -519,3 +519,13 @@ def test_one_grant_for_many_requests(monkeypatch, app_server):
         assert calls == ["127.0.0.1"]
     finally:
         srv.shutdown()
+
+
+def test_tv_page_is_a_display_page_unless_turned_off():
+    assert portal.is_tool_page("/tv")
+    assert portal.is_tool_page("/tv/state")
+    assert not portal.is_tool_page("/tvx")
+    assert not portal.is_tool_page("/tv", tv=False)
+    assert portal.is_tool_page("/kiosk", tv=False)
+    assert portal.Config.from_env({}).tv is True
+    assert portal.Config.from_env({"PORTAL_TV": "0"}).tv is False
