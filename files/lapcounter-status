@@ -78,6 +78,9 @@ class State:
     app_ok: bool = False
     decoder: dict = field(default_factory=dict)
     race: dict | None = None
+    # The checked-out event's RC Race HQ page (app /api/event/current):
+    # {"eventId", "title", "eventUrl"}. The QR code opens it when set.
+    event: dict | None = None
 
 
 # ── Collecting ──────────────────────────────────────────────────────────────
@@ -179,6 +182,8 @@ def collect() -> State:
         st.decoder = live.get("decoder") or {}
         race = get_json("/api/race/current")
         st.race = race if race and race.get("phase") else None
+        ev = (get_json("/api/event/current") or {}).get("event")
+        st.event = ev if isinstance(ev, dict) and str(ev.get("eventUrl", "")).startswith(("https://", "http://")) else None
     return st
 
 
@@ -455,42 +460,57 @@ def _total(ms) -> str:
     return f"{int(s // 60)}:{s % 60:04.1f}"
 
 
-QR_CACHE: dict[int, object] = {}
+QR_CACHE: dict[tuple[int, str], object] = {}
 
 
-def qr_image(size: int):
-    """RACE_URL as a QR code about `size` pixels square (whole pixels per
+def qr_target(st: State) -> str:
+    """What the code opens: the event's RC Race HQ page once an event is
+    checked out on this Pi, else the Pi's own race page."""
+    return (st.event or {}).get("eventUrl") or RACE_URL
+
+
+def qr_image(size: int, data: str = RACE_URL):
+    """`data` as a QR code about `size` pixels square (whole pixels per
     module, so it stays sharp). None without python3-qrcode."""
-    if size not in QR_CACHE:
+    key = (size, data)
+    if key not in QR_CACHE:
         try:
             import qrcode
         except ImportError:
             return None
         from PIL import Image
         qr = qrcode.QRCode(border=4, error_correction=qrcode.constants.ERROR_CORRECT_M)
-        qr.add_data(RACE_URL)
+        qr.add_data(data)
         grid = qr.get_matrix()
         n = len(grid)
         img = Image.new("L", (n, n))
         img.putdata([0 if cell else 255 for row in grid for cell in row])
         k = max(1, size // n)
-        QR_CACHE[size] = img.resize((n * k, n * k), Image.NEAREST).convert("RGB")
-    return QR_CACHE[size]
+        QR_CACHE[key] = img.resize((n * k, n * k), Image.NEAREST).convert("RGB")
+    return QR_CACHE[key]
 
 
 def draw_qr(img, d, cx: int, cy: int, size: int, st: State, k: float) -> None:
-    """Scan-me block centred on (cx, cy): join line, QR code, typed address."""
-    qr = qr_image(size)
+    """Scan-me block centred on (cx, cy). With an event checked out: "Scan to
+    view event", the code, the event's title. Before that: join the Wi-Fi,
+    then scan for the Pi's race page."""
+    qr = qr_image(size, qr_target(st))
     if qr is None:
         return
     x, y = cx - qr.width // 2, cy - qr.height // 2
     img.paste(qr, (x, y))
+    bold = _font(int(18 * k), bold=True)
+    if st.event:
+        d.text((cx, y - int(10 * k)), "Scan to view event", font=bold, fill=TEXT, anchor="md")
+        title = str(st.event.get("title") or "")
+        if title:
+            font = _font(int(18 * k))
+            d.text((cx, y + qr.height + int(10 * k)), _fit(d, title, font, max(qr.width + int(60 * k), 100)),
+                   font=font, fill=DIM, anchor="ma")
+        return
     d.text((cx, y - int(10 * k)), f"1. Join {st.ssid or 'the event Wi-Fi'}",
-           font=_font(int(18 * k), bold=True), fill=TEXT, anchor="md")
-    d.text((cx, y + qr.height + int(10 * k)), "2. Scan, or type",
-           font=_font(int(18 * k), bold=True), fill=TEXT, anchor="ma")
-    d.text((cx, y + qr.height + int(34 * k)), RACE_NAME,
-           font=_font(int(18 * k)), fill=DIM, anchor="ma")
+           font=bold, fill=TEXT, anchor="md")
+    d.text((cx, y + qr.height + int(10 * k)), "2. Scan to check in", font=bold, fill=TEXT, anchor="ma")
 
 
 def status_strip(st: State) -> list[tuple[str, tuple]]:
@@ -567,8 +587,10 @@ def draw_hdmi(st: State, w: int = 1280, h: int = 720, now: float | None = None):
     body_top, body_bot = top + px(16), h - strip - px(12)
     standings = (race or {}).get("standings") or []
     # The QR code gives way to the standings from the countdown to the finish.
-    show_qr = (st.wifi_up and (race or {}).get("phase") not in ("countdown", "running", "finishing")
-               and qr_image(px(280 if not standings else 220)) is not None)
+    # An event link works on mobile data too; the Pi's own page needs its Wi-Fi.
+    show_qr = ((st.wifi_up or st.event is not None)
+               and (race or {}).get("phase") not in ("countdown", "running", "finishing")
+               and qr_image(px(280 if not standings else 220), qr_target(st)) is not None)
     tw = w  # table width
     if show_qr and not standings:
         draw_qr(img, d, w // 2, (body_top + body_bot) // 2 + px(40), px(280), st, k)
