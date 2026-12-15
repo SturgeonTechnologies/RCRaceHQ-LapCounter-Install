@@ -1269,6 +1269,70 @@ lcd_overlay_dirs() {
     return 0
 }
 
+readonly LCD_GUARD=/usr/local/sbin/lapcounter-lcd-overlay
+
+# Copy our overlay(s) into every overlays folder that lacks them.
+lcd_sync_overlays() {
+    local boot=$1 f d
+    for f in "$LCD_SHARE_DIR"/*.dtbo; do
+        [[ -f $f ]] || continue
+        while read -r d; do
+            [[ -n $d ]] || continue
+            cmp -s "$f" "$d/$(basename "$f")" || { cp -f "$f" "$d/"; LCD_REBOOT=1; }
+        done < <(lcd_overlay_dirs "$boot")
+    done
+}
+
+# One script, run three ways: after kernel installs, after initramfs
+# updates, and at boot. At boot, if it had to put the overlay back and the
+# LCD isn't up, it reboots once (the next boot finds nothing to copy).
+lcd_install_guard() {
+    local boot=$1
+    write_file "$LCD_GUARD" 0755 <<EOF || true
+#!/bin/sh
+# Managed by RC Race HQ install.sh (--lcd). Kernel updates and Ubuntu's
+# A/B boot swap can leave the boot partition without the LCD overlay.
+copied=0
+for f in ${LCD_SHARE_DIR}/*.dtbo; do
+    [ -f "\$f" ] || continue
+    for d in ${boot}/current/overlays ${boot}/new/overlays ${boot}/overlays; do
+        [ -d "\$d" ] || continue
+        cmp -s "\$f" "\$d/\$(basename "\$f")" && continue
+        cp -f "\$f" "\$d/" && copied=1 && echo "restored \$(basename "\$f") in \$d"
+    done
+done
+if [ "\$1" = "--boot" ] && [ \$copied -eq 1 ] && ! grep -qs '^fb_' /sys/class/graphics/fb*/name; then
+    echo "LCD overlay was missing; rebooting once to load it"
+    sync
+    systemctl --no-block reboot
+fi
+exit 0
+EOF
+    local hook
+    for hook in "/etc/kernel/postinst.d/$LCD_HOOK_NAME" "/etc/initramfs/post-update.d/$LCD_HOOK_NAME"; do
+        [[ -d $(dirname "$hook") ]] || continue
+        write_file "$hook" 0755 <<EOF || true
+#!/bin/sh
+exec $LCD_GUARD
+EOF
+    done
+    write_file /etc/systemd/system/lapcounter-lcd-overlay.service 0644 <<EOF || true
+[Unit]
+Description=Put the lap counter LCD overlay back if an update removed it
+After=local-fs.target
+Before=lapcounter-status.service
+
+[Service]
+Type=oneshot
+ExecStart=$LCD_GUARD --boot
+
+[Install]
+WantedBy=multi-user.target
+EOF
+    systemctl daemon-reload
+    systemctl enable --quiet lapcounter-lcd-overlay.service || true
+}
+
 remove_lcd() {
     local boot config
     boot=$(lcd_boot_dir) || return 0
@@ -1285,13 +1349,25 @@ remove_lcd() {
         rm -rf "$LCD_SHARE_DIR"
     fi
     rm -f "/etc/kernel/postinst.d/$LCD_HOOK_NAME" "/etc/initramfs/post-update.d/$LCD_HOOK_NAME"
+    if [[ -f /etc/systemd/system/lapcounter-lcd-overlay.service ]]; then
+        systemctl disable --quiet lapcounter-lcd-overlay.service || true
+        rm -f /etc/systemd/system/lapcounter-lcd-overlay.service
+        systemctl daemon-reload
+    fi
+    rm -f "$LCD_GUARD"
     ok "LCD removed$([[ $LCD_REBOOT -eq 1 ]] && echo '; reboot to finish')"
 }
 
 setup_lcd() {
     case $LCD_MODEL in
-        "")   grep -qsxF "$LCD_BEGIN" "$(lcd_boot_dir 2>/dev/null)/config.txt" \
-                  && info "LCD: keeping the one set up earlier (--lcd none removes it)"
+        "")   if grep -qsxF "$LCD_BEGIN" "$(lcd_boot_dir 2>/dev/null)/config.txt"; then
+                  info "LCD: keeping the one set up earlier (--lcd none removes it)"
+                  # Older installs only had the kernel hook, which can miss
+                  # Ubuntu's new/ -> current/ swap. Refresh the guard and put
+                  # a missing overlay back.
+                  lcd_install_guard "$(lcd_boot_dir)"
+                  lcd_sync_overlays "$(lcd_boot_dir)"
+              fi
               return 0 ;;
         none) remove_lcd; return 0 ;;
     esac
@@ -1313,29 +1389,13 @@ setup_lcd() {
         rm -f "$tmp"
     fi
 
-    # 2. Copy it into every overlays folder, now and after kernel updates.
-    write_file "/etc/kernel/postinst.d/$LCD_HOOK_NAME" 0755 <<EOF || true
-#!/bin/sh
-# Managed by RC Race HQ install.sh (--lcd). Kernel and firmware updates can
-# rewrite the boot partition's overlays folder; put the LCD overlay back.
-for f in ${LCD_SHARE_DIR}/*.dtbo; do
-    [ -f "\$f" ] || continue
-    for d in ${boot}/current/overlays ${boot}/new/overlays ${boot}/overlays; do
-        [ -d "\$d" ] && cp -f "\$f" "\$d/"
-    done
-done
-exit 0
-EOF
-    if [[ -d /etc/initramfs/post-update.d ]]; then
-        install -o root -g root -m 0755 "/etc/kernel/postinst.d/$LCD_HOOK_NAME" \
-            "/etc/initramfs/post-update.d/$LCD_HOOK_NAME"
-    fi
-    local dirs d
-    dirs=$(lcd_overlay_dirs "$boot")
-    [[ -n $dirs ]] || die "No overlays folder under $boot (looked for current/, new/ and overlays/)."
-    while read -r d; do
-        cmp -s "$dtbo" "$d/${LCD_OVERLAY}.dtbo" || { cp -f "$dtbo" "$d/"; LCD_REBOOT=1; }
-    done <<<"$dirs"
+    # 2. Copy it into every overlays folder, now, after kernel updates and
+    #    at every boot (Ubuntu's A/B boot can swap new/ into current/ after
+    #    the kernel hook has already run).
+    lcd_install_guard "$boot"
+    [[ -n $(lcd_overlay_dirs "$boot") ]] \
+        || die "No overlays folder under $boot (looked for current/, new/ and overlays/)."
+    lcd_sync_overlays "$boot"
 
     # 3. config.txt: SPI on and the overlay, in our own [all] block at the end.
     local block
