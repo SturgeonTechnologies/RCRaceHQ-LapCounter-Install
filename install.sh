@@ -44,6 +44,11 @@
 #                        Leave it off to keep whatever is set up now. Needs a
 #                        reboot the first time.
 #   --lcd-rotate DEG     LCD rotation: 0, 90, 180 or 270 (default: 270)
+#   --ignore-license-updates
+#                        On a lap counter with a standalone license, install the
+#                        build you asked for even if it was released after the
+#                        license's updates ended. Standalone features stay off
+#                        on that build until you renew updates.
 #   --no-tv              Turn off the TV page shortcut. Normally TVs and display
 #                        Pis that open http://race/tv on the event Wi-Fi go
 #                        straight to it, with no welcome page. Kept on re-runs;
@@ -167,6 +172,7 @@ LCD_ROTATE=270
 TV=""                 # "" = leave as is (on for a new install), on, off
 DISPLAY_MODE=0        # 1 = set this Pi up as a TV display (--display)
 TV_HOST=""            # display: lap counter to show ("" = AP_ADDRESS)
+IGNORE_LICENSE_UPDATES=0
 
 readonly LOG_FILE="/var/log/lapcounter-install.log"
 readonly STATE_FILE="/etc/lapcounter-install.conf"
@@ -274,6 +280,7 @@ parse_args() {
             --lcd-rotate)  LCD_ROTATE=${2:?--lcd-rotate needs 0, 90, 180 or 270}; shift ;;
             --tv)          TV=on ;;
             --no-tv)       TV=off ;;
+            --ignore-license-updates) IGNORE_LICENSE_UPDATES=1 ;;
             --display)     DISPLAY_MODE=1 ;;
             --tv-host)     TV_HOST=${2:?--tv-host needs a host or IP}; DISPLAY_MODE=1; shift ;;
             -*)            die "Unknown option: $1 (see --help)" ;;
@@ -1105,6 +1112,106 @@ resolve_tag() {
     ok "Image ${IMAGE_REF}$([[ $TAG == latest ]] && echo '  (latest today)')"
 }
 
+# ── Standalone license: updates window ──────────────────────────────────────
+# A standalone license (RCRaceHQ-LapCounter docs/standalone-license.md)
+# includes updates released up to its updatesUntil date. The app refuses to
+# run standalone on a newer build; here we just don't move the Pi onto one.
+# The file's signature isn't checked here (the app does that): this only
+# reads the date to pick a build.
+readonly LICENSE_FILE="${APP_DATA_DIR}/license.json"
+
+# updatesUntil (YYYY-MM-DD) from this Pi's license file, or nothing.
+license_updates_until() {
+    [[ -f $LICENSE_FILE ]] || return 0
+    local payload
+    payload=$(jq -r '.payload // empty' "$LICENSE_FILE" 2>/dev/null) || return 0
+    [[ -n $payload ]] || return 0
+    payload=${payload//-/+}
+    payload=${payload//_//}
+    while (( ${#payload} % 4 )); do payload+="="; done
+    base64 -d <<<"$payload" 2>/dev/null | jq -r '.updatesUntil // empty' 2>/dev/null \
+        | grep -E '^[0-9]{4}-[0-9]{2}-[0-9]{2}$' || true
+}
+
+# Release date (YYYY-MM-DD) of a tag's arm64 build, from its
+# org.opencontainers.image.created label. Nothing for older builds without it.
+image_release_date() {
+    local token=$1 tag=$2 manifest config
+    manifest=$(registry_get "$token" "manifests/${tag}") || return 0
+    if jq -e '.manifests' >/dev/null <<<"$manifest"; then
+        local digest
+        digest=$(jq -r '.manifests[] | select(.platform.architecture == "arm64") | .digest' <<<"$manifest" | head -1)
+        [[ -n $digest ]] || return 0
+        manifest=$(registry_get "$token" "manifests/${digest}") || return 0
+    fi
+    config=$(registry_get "$token" "blobs/$(jq -r .config.digest <<<"$manifest")") || return 0
+    jq -r '.config.Labels["org.opencontainers.image.created"] // empty' <<<"$config" | cut -c1-10 \
+        | grep -E '^[0-9]{4}-[0-9]{2}-[0-9]{2}$' || true
+}
+
+# The image this Pi runs now (from the last install's state file).
+installed_image() {
+    [[ -f $STATE_FILE ]] || return 0
+    sed -n 's/^IMAGE=//p' "$STATE_FILE" | head -1
+}
+
+# Keep the installed build when the one we resolved is past the license's
+# updates window.
+check_license_updates() {
+    local until released current token
+    until=$(license_updates_until)
+    [[ -n $until ]] || return 0
+    if ! token=$(registry_token); then
+        warn "Couldn't check the build's release date against the license."
+        return 0
+    fi
+    released=$(image_release_date "$token" "$RESOLVED_TAG")
+    if [[ -z $released ]]; then
+        info "Standalone license: updates included until ${until}"
+        return 0
+    fi
+    if [[ ! $released > $until ]]; then
+        ok "Standalone license: this build (${released}) is within updates until ${until}"
+        return 0
+    fi
+    if [[ $IGNORE_LICENSE_UPDATES -eq 1 ]]; then
+        warn "This build (${released}) came out after the license's updates ended (${until})."
+        warn "Installing anyway (--ignore-license-updates): standalone features stay off until you renew updates."
+        return 0
+    fi
+    current=$(installed_image)
+    if [[ $current == "$IMAGE_REF" ]]; then
+        return 0
+    fi
+    if [[ -n $current ]]; then
+        warn "This lap counter's license includes updates until ${until}, and the newest build came out ${released}."
+        warn "Keeping the installed build (${current}). Renew updates on RC Race HQ (Account -> My licenses),"
+        warn "press Refresh on the lap counter's license settings, then run the installer again."
+        IMAGE_REF=$current
+        RESOLVED_TAG=${current##*:}
+        return 0
+    fi
+    die "This lap counter's license includes updates until ${until}, but build ${RESOLVED_TAG} came out ${released}.
+  Install a build from before then (pass its tag, like sha-1a2b3c4), renew updates on RC Race HQ,
+  or add --ignore-license-updates to install it without standalone features."
+}
+
+# Standalone license files can come on a USB stick: mount sticks read-only
+# under /media/usb-<dev> (Raspberry Pi OS Lite doesn't on its own), where the
+# web container can see them.
+setup_usb_automount() {
+    install -d -m 0755 /media
+    if write_file /etc/udev/rules.d/90-lapcounter-usb.rules 0644 <<'RULES'
+# Managed by RC Race HQ install.sh: mount USB sticks read-only for the lap
+# counter's "Check USB stick" (standalone license files).
+ACTION=="add", SUBSYSTEMS=="usb", SUBSYSTEM=="block", ENV{ID_FS_USAGE}=="filesystem", \
+  RUN{program}+="/usr/bin/systemd-mount --no-block --automount=yes --collect --options=ro,nosuid,nodev,noexec $devnode /media/usb-%k"
+RULES
+    then
+        udevadm control --reload-rules || true
+    fi
+}
+
 # True if this Pi has sound devices and the image build has lapcounter.pa.
 # Pulls the image so the check (and the compose start after it) use it.
 pa_supported() {
@@ -1121,6 +1228,8 @@ pa_supported() {
 
 setup_app() {
     resolve_tag
+    check_license_updates
+    setup_usb_automount
 
     # Private image only: same file `docker login` writes, root-only.
     if [[ -n ${GHCR_TOKEN:-} ]]; then
@@ -1188,6 +1297,9 @@ services:
     volumes:
       - ${APP_DATA_DIR}:${APP_DATA_DIR}
       - ${RC4_DIR}:${RC4_DIR}
+      # USB sticks (standalone license files), read-only; rslave so sticks
+      # plugged in after the start show up.
+      - /media:/media:ro,rslave
   lapd:
     image: "${IMAGE_REF}"
     network_mode: host
