@@ -50,6 +50,7 @@ curl -fsSL https://www.rcracehq.com/lapcounter/install.sh \
 | `--no-tv` | TV page on | Give TVs on the event Wi-Fi the welcome page like phones. Normally `http://race/tv` (and `http://10.77.0.1/tv`) opens straight away so TV screens and [display Pis](#tv-displays) just work. Kept on re-runs; `--tv` turns it back on. |
 | `--display` | — | Set up **this** Pi as a [TV display](#tv-displays) instead of a lap counter. |
 | `--tv-host HOST` | `10.77.0.1` | With `--display`: the lap counter to show. The default is the lap counter's address on its own event Wi-Fi. |
+| `--ignore-license-updates` | off | On a lap counter with a [standalone license](#standalone-license), install a build released after the license's updates ended. Normally the installer keeps the build you have instead. |
 
 **Freshly imaged Pi?** It usually runs its automatic updates in the first
 10-15 minutes after booting. The installer checks for that first and stops
@@ -67,6 +68,20 @@ first run takes about 5-10 minutes on a Pi 4.
 After it finishes: open `http://<hostname>.local/` from the wired side, or join
 the **RC Race Event** Wi-Fi, tap **Continue** on the welcome page, or open `http://race.rcracehq.com`. On the Pi,
 `journalctl -u openstint -f` shows decoder `S` lines every second.
+
+## Standalone license
+
+A lap counter can run without a club link on RC Race HQ with a standalone
+license (`/var/lib/lapcounter/license.json`, see the app's
+`docs/standalone-license.md`). A license includes updates released up to its
+*updates until* date. Re-running the installer is still how you update, but on a
+licensed Pi it won't move to a build released after that date: it keeps the
+build you have and says so. Renew updates on RC Race HQ (Account → My licenses),
+press **Refresh** on the lap counter's license settings, then run it again.
+
+The installer also mounts USB sticks read-only at `/media/usb-<device>` (a udev
+rule, `/etc/udev/rules.d/90-lapcounter-usb.rules`) so the lap counter's
+**Check USB stick** can load a license file at a track without internet.
 
 ## TV displays
 
