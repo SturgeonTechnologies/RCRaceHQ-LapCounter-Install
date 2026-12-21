@@ -17,9 +17,11 @@ jobs:
         with:
           python-version: "3.12"
       - name: Syntax check
-        run: bash -n install.sh
+        run: |
+          bash -n install.sh
+          bash -n files/lapcounter-ssm-register
       - name: shellcheck
-        run: shellcheck install.sh
+        run: shellcheck install.sh files/lapcounter-ssm-register .github/scripts/ssm-update.sh
       - name: Helper tests
         run: |
           pip install pytest pyzmq pillow qrcode

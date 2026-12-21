@@ -1,0 +1,140 @@
+#!/usr/bin/env bash
+#
+# lapcounter-ssm-register — connect this lap counter to AWS Systems Manager
+# (hybrid activation) so it can be updated and reached from the AWS console
+# with no SSH: Run Command / State Manager re-run install.sh, Session Manager
+# gives a browser shell.
+#
+#   curl -fsSL https://raw.githubusercontent.com/SturgeonTechnologies/RCRaceHQ-LapCounter-Install/main/files/lapcounter-ssm-register \
+#     | sudo bash -s -- ACTIVATION_CODE ACTIVATION_ID [REGION]
+#
+# ACTIVATION_CODE / ACTIVATION_ID come from `aws ssm create-activation` (or
+# Systems Manager -> Hybrid Activations in the console). REGION defaults to
+# us-west-2. Only outbound HTTPS (443) is used; nothing listens on the Pi.
+#
+# Safe to run again: an already registered Pi is left as it is unless you add
+# --reregister (needs a new activation).
+#
+# What it does:
+#   1. Installs amazon-ssm-agent from AWS's own regional bucket (debian_arm64)
+#   2. Registers it with the activation, starts it, enables it at boot
+#   3. Saves the login user for install.sh --unattended
+#   4. Prints the managed node ID and the command that tags it Role=lapcounter
+#      (the update document and the GitHub Actions target that tag)
+#
+# The activation code isn't written to any file or log by this script.
+#
+# SPDX-License-Identifier: LicenseRef-FSL-1.1-ALv2
+# Copyright 2026 Sturgeon Technologies LLC
+
+set -Eeuo pipefail
+
+readonly STATE_FILE=/etc/lapcounter-install.conf
+readonly REG_FILE=/var/lib/amazon/ssm/registration
+
+die()  { printf '\n✗ %s\n' "$*" >&2; exit 1; }
+ok()   { printf '   ✓ %s\n' "$*"; }
+info() { printf '   %s\n' "$*"; }
+
+CODE=""; ID=""; REGION="us-west-2"; REREGISTER=0
+args=()
+for a in "$@"; do
+    case $a in
+        --reregister) REREGISTER=1 ;;
+        -h|--help) sed -n '3,/^# SPDX/{/^# SPDX/d;s/^# \{0,1\}//;p}' "${BASH_SOURCE[0]}" 2>/dev/null \
+                       || echo "Usage: ... | sudo bash -s -- ACTIVATION_CODE ACTIVATION_ID [REGION]"; exit 0 ;;
+        -*) die "Unknown option: $a" ;;
+        *) args+=("$a") ;;
+    esac
+done
+[[ ${#args[@]} -ge 1 ]] && CODE=${args[0]}
+[[ ${#args[@]} -ge 2 ]] && ID=${args[1]}
+[[ ${#args[@]} -ge 3 ]] && REGION=${args[2]}
+
+[[ $EUID -eq 0 ]] || die "Run it with sudo:  curl -fsSL <url> | sudo bash -s -- CODE ID"
+[[ $(uname -m) == aarch64 ]] || die "This is for the lap counter Pi (arm64). This one is $(uname -m)."
+[[ $REGION =~ ^[a-z]{2}(-[a-z]+)+-[0-9]$ ]] || die "Region '$REGION' doesn't look like an AWS region (us-west-2)."
+
+# install.sh --unattended (run by SSM as root) needs the Pi's login user.
+save_user() {
+    local u=${SUDO_USER:-}
+    [[ -n $u && $u != root ]] || return 0
+    if [[ -f $STATE_FILE ]] && ! grep -q '^USER=' "$STATE_FILE"; then
+        printf 'USER=%s\n' "$u" >>"$STATE_FILE"
+        ok "Saved $u as this lap counter's user for unattended updates"
+    fi
+}
+
+managed_id() {
+    [[ -r $REG_FILE ]] || return 0
+    sed -n 's/.*"ManagedInstanceID" *: *"\(mi-[0-9a-f]*\)".*/\1/p' "$REG_FILE" | head -1
+}
+
+# The agent binary: snap (some Ubuntu images) or the .deb.
+agent_bin() {
+    if [[ -x /snap/amazon-ssm-agent/current/amazon-ssm-agent ]]; then
+        echo /snap/amazon-ssm-agent/current/amazon-ssm-agent
+    else
+        command -v amazon-ssm-agent || true
+    fi
+}
+agent_unit() {
+    if systemctl list-unit-files snap.amazon-ssm-agent.amazon-ssm-agent.service >/dev/null 2>&1 \
+        && [[ -x /snap/amazon-ssm-agent/current/amazon-ssm-agent ]]; then
+        echo snap.amazon-ssm-agent.amazon-ssm-agent.service
+    else
+        echo amazon-ssm-agent.service
+    fi
+}
+
+printf '\n== RC Race HQ lap counter: AWS Systems Manager ==\n'
+
+# 1. Agent
+if [[ -z $(agent_bin) ]]; then
+    tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
+    url="https://s3.${REGION}.amazonaws.com/amazon-ssm-${REGION}/latest/debian_arm64/amazon-ssm-agent.deb"
+    info "Downloading amazon-ssm-agent ($url)"
+    curl -fsSL --retry 3 "$url" -o "$tmp/amazon-ssm-agent.deb" || die "Couldn't download the agent. Check the Pi's internet."
+    dpkg -i "$tmp/amazon-ssm-agent.deb" >/dev/null || die "Installing the agent failed (dpkg)."
+fi
+BIN=$(agent_bin); UNIT=$(agent_unit)
+[[ -n $BIN ]] || die "amazon-ssm-agent isn't installed."
+ok "amazon-ssm-agent $("$BIN" --version 2>/dev/null | awk '{print $NF}')"
+
+# 2. Register
+current=$(managed_id)
+if [[ -n $current && $REREGISTER -eq 0 ]]; then
+    ok "Already registered as $current (add --reregister with a new activation to change it)"
+else
+    [[ -n $CODE && -n $ID ]] || die "Needs the activation code and ID:  ... | sudo bash -s -- CODE ID"
+    [[ $ID =~ ^[0-9a-f-]{36}$ ]] || die "Activation ID '$ID' should look like 1a2b3c4d-....(36 characters)."
+    systemctl stop "$UNIT" 2>/dev/null || true
+    # -y: replace an earlier registration without asking.
+    "$BIN" -register -y -code "$CODE" -id "$ID" -region "$REGION" \
+        || die "Registration failed. Activations expire (24 h by default) and allow a set number of registrations;
+  create a new one and run this again with --reregister."
+    current=$(managed_id)
+    ok "Registered as ${current:-?} in $REGION"
+fi
+systemctl enable --quiet "$UNIT" 2>/dev/null || true
+systemctl restart "$UNIT"
+sleep 3
+systemctl is-active --quiet "$UNIT" || die "The agent isn't running. Logs: journalctl -u $UNIT -n 50"
+ok "Agent running ($UNIT)"
+
+# 3. User for install.sh --unattended
+save_user
+
+# 4. Next step
+cat <<EOF
+
+   Next, from a machine with the AWS CLI (or AWS CloudShell in a browser),
+   tag it so updates find it:
+
+     aws ssm add-tags-to-resource --region ${REGION} --resource-type ManagedInstance \\
+       --resource-id ${current:-mi-XXXXXXXXXXXXXXXXX} --tags Key=Role,Value=lapcounter
+
+   Then it shows in Systems Manager -> Fleet Manager within a minute.
+   Agent log: journalctl -u ${UNIT} -f
+
+EOF
