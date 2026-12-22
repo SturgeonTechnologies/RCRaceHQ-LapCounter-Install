@@ -211,10 +211,11 @@ usage() { sed -n '4,/^# SPDX/{/^# SPDX/d;s/^# \{0,1\}//;p}' "${BASH_SOURCE[0]}" 
 #   updates, so a lock that is still held after 2 minutes means something is
 #   wrong; fail rather than sit silently. Network timeouts stop a dead mirror
 #   from hanging the install, and NEEDRESTART_MODE stops Ubuntu's "restart
-#   services?" dialog.
+#   services?" dialog. NEEDRESTART_SUSPEND skips needrestart's report after
+#   every install, which otherwise fills the log with the same service list.
 APT_OPTS=(-q -o DPkg::Lock::Timeout=120 -o Acquire::http::Timeout=30
           -o Acquire::https::Timeout=30 -o Acquire::Retries=3)
-apt_get() { DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a apt-get "${APT_OPTS[@]}" "$@"; }
+apt_get() { DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a NEEDRESTART_SUSPEND=1 apt-get "${APT_OPTS[@]}" "$@"; }
 
 apt_install() {
     apt_get install -y -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold "$@" >/dev/null
@@ -642,7 +643,49 @@ EOF
     ok "Hostname: $NEW_HOSTNAME"
 }
 
+# The event Wi-Fi needs a real Wi-Fi device. Some boards have none, e.g. a
+# Compute Module 4 without the wireless option.
+check_wifi_device() {
+    if [[ ! -e /sys/class/net/$WIFI_IF ]]; then
+        local seen
+        seen=$(for d in /sys/class/net/*; do [[ -e $d/wireless || -e $d/phy80211 ]] && basename "$d"; done | paste -sd' ' -)
+        die "This Pi has no ${WIFI_IF}, so there's nothing to run the event Wi-Fi on.
+  Boards without built-in Wi-Fi (like a Compute Module 4 without the wireless option)
+  can't host it. Run this again with --no-ap to skip the event Wi-Fi.
+  Wi-Fi devices found: ${seen:-none}"
+    fi
+    [[ -e /sys/class/net/$WIFI_IF/wireless || -e /sys/class/net/$WIFI_IF/phy80211 ]] \
+        || die "${WIFI_IF} isn't a Wi-Fi device. Run this again with --no-ap to skip the event Wi-Fi."
+}
+
+# Make sure NetworkManager manages the Wi-Fi device. On Ubuntu Server images
+# netplan/networkd (or a global unmanaged-devices rule) can leave it unmanaged,
+# and then "nmcli connection up" fails with "No suitable device found".
+manage_wifi_device() {
+    if write_file /etc/NetworkManager/conf.d/90-race-hotspot.conf 0644 <<EOF
+# Managed by RC Race HQ install.sh: NetworkManager runs the event Wi-Fi on ${WIFI_IF}.
+[device-race-hotspot]
+match-device=interface-name:${WIFI_IF}
+managed=1
+EOF
+    then
+        nmcli general reload conf >/dev/null 2>&1 || systemctl reload NetworkManager.service
+    fi
+    nmcli device set "$WIFI_IF" managed yes >/dev/null 2>&1 || true
+
+    local state=""
+    for _ in $(seq 1 15); do
+        state=$(nmcli -g GENERAL.STATE device show "$WIFI_IF" 2>/dev/null || true)
+        [[ -n $state && $state != *unmanaged* ]] && break
+        sleep 1
+    done
+    [[ -n $state && $state != *unmanaged* ]] \
+        || die "NetworkManager won't manage ${WIFI_IF} (state: ${state:-not found}).
+  Check: nmcli device status; ls /etc/NetworkManager/conf.d /usr/lib/NetworkManager/conf.d /run/NetworkManager/conf.d"
+}
+
 setup_network_manager() {
+    check_wifi_device
     if [[ $OS_ID == ubuntu ]]; then
         # Ubuntu Server runs netplan/networkd. Add NetworkManager next to it for
         # Wi-Fi only (Ubuntu's package leaves eth0 to networkd, so SSH stays up).
@@ -655,6 +698,7 @@ setup_network_manager() {
     fi
     [[ $(nmcli -t -f RUNNING general 2>/dev/null) == running ]] \
         || die "NetworkManager isn't running; it's needed for the event Wi-Fi."
+    manage_wifi_device
 }
 
 setup_wifi_country() {
@@ -727,7 +771,7 @@ method=disabled
 EOF
 
     nmcli connection reload
-    nmcli connection up "$con" >/dev/null
+    nmcli connection up "$con" ifname "$WIFI_IF" >/dev/null
 
     [[ $(nmcli -g ipv4.method connection show "$con") == manual ]] \
         || die "The '$con' Wi-Fi profile isn't in manual mode (NetworkManager would run its own dnsmasq).
