@@ -190,6 +190,108 @@ line is also GPIO17, so it can't share a Pi with this LCD.
 To add another screen later: add a model to `lcd_profile()` in `install.sh`
 (overlay name, pinned URL, sha256).
 
+## Remote updates (AWS Systems Manager)
+
+A lap counter registered with AWS Systems Manager can be updated and reached
+from a browser, with no SSH and no open ports (the agent only calls out on 443):
+
+- **Merge = update.** A merge to `main` here (installer) or in
+  RCRaceHQ-LapCounter (app) re-runs `install.sh --unattended` on the Pi
+  through Run Command. The run in GitHub Actions shows the Pi's output.
+- **On a schedule.** State Manager re-runs it every 30 minutes (Tag=latest),
+  which catches up a Pi that was offline during a merge.
+- **By hand.** Actions → **update-lapcounter** → Run workflow (works in the
+  GitHub phone app): pick the app build, an installer branch to try before
+  merging, or force it.
+- **Shell in a browser.** Systems Manager → Fleet Manager → the Pi → Start
+  session (Session Manager).
+
+`--unattended` keeps the Pi's own options (event Wi-Fi on/off, name, password,
+country, status screen, build with `current`) and **won't start while a heat
+is starting or on track**; `Force=yes` overrides that. The update needs the Pi
+to have internet on its wired port, as the installer always does.
+
+AWS side: [`infrastructure/lapcounter-ssm.yml`](https://github.com/SturgeonTechnologies/RCRaceHQ/blob/dev/infrastructure/lapcounter-ssm.yml)
+in RCRaceHQ (node role, the `RCRaceHQ-LapCounter-Update` document, the
+schedule, and the GitHub role, which can only send that document to nodes
+tagged `Role=lapcounter`).
+
+### Setup, once
+
+From a machine with the AWS CLI, or **AWS CloudShell** in the console (a
+browser is enough):
+
+1. **Stack** (in RCRaceHQ):
+
+   ```bash
+   aws cloudformation deploy --region us-west-2 --stack-name RCRaceHQ-LapCounter-SSM \
+     --template-file infrastructure/lapcounter-ssm.yml --capabilities CAPABILITY_NAMED_IAM
+   ```
+
+   `--parameter-overrides UpdateSchedule=off` (or `"rate(1 hour)"`) changes the schedule.
+
+2. **Advanced tier**, only for Session Manager (browser shell) on a Pi. About
+   $0.00695 per Pi-hour, roughly $5 a month per Pi. Run Command, the schedule
+   and merge updates work without it.
+
+   ```bash
+   aws ssm update-service-setting --region us-west-2 \
+     --setting-id arn:aws:ssm:us-west-2:$(aws sts get-caller-identity --query Account --output text):servicesetting/ssm/managed-instance/activation-tier \
+     --setting-value advanced
+   ```
+
+3. **GitHub:** in both RCRaceHQ-LapCounter and RCRaceHQ-LapCounter-Install,
+   Settings → Secrets and variables → Actions → Variables → New repository
+   variable `LAPCOUNTER_SSM_ROLE_ARN` = the stack's `DeployRoleArn` output:
+
+   ```bash
+   aws cloudformation describe-stacks --region us-west-2 --stack-name RCRaceHQ-LapCounter-SSM \
+     --query "Stacks[0].Outputs[?OutputKey=='DeployRoleArn'].OutputValue" --output text
+   ```
+
+   The jobs use the `lapcounter-deploy` Environment (created on first run;
+   limit it to `main` under Settings → Environments if you like). Delete the
+   variable to turn merge updates off.
+
+### Each Pi, once
+
+1. **Activation** (valid 24 hours, one Pi; console: Systems Manager → Hybrid
+   Activations → Create, IAM role `rcracehq-lapcounter-ssm-node`):
+
+   ```bash
+   aws ssm create-activation --region us-west-2 --iam-role rcracehq-lapcounter-ssm-node \
+     --registration-limit 1 --default-instance-name lapcounter --description "RC Race HQ lap counter"
+   ```
+
+   It prints `ActivationCode` and `ActivationId`.
+
+2. **On the Pi** (SSH, or a keyboard and screen: press Alt+F2 for a login
+   when the status screen is up), with the Pi on wired internet:
+
+   ```bash
+   curl -fsSL https://raw.githubusercontent.com/SturgeonTechnologies/RCRaceHQ-LapCounter-Install/main/files/lapcounter-ssm-register \
+     | sudo bash -s -- ACTIVATION_CODE ACTIVATION_ID
+   ```
+
+   It installs `amazon-ssm-agent`, registers, saves the login user for
+   unattended runs, and prints the Pi's `mi-...` ID.
+
+3. **Tag it** so updates find it (the script prints this with the real ID):
+
+   ```bash
+   aws ssm add-tags-to-resource --region us-west-2 --resource-type ManagedInstance \
+     --resource-id mi-XXXXXXXXXXXXXXXXX --tags Key=Role,Value=lapcounter
+   ```
+
+4. **Test:** Actions → update-lapcounter → Run workflow (defaults: keep the
+   app build, installer from `main`). A green run with the installer's
+   summary means it works.
+
+Re-registering (a new Pi image, a different account): new activation, then
+the same command with `--reregister`. Logs on the Pi:
+`journalctl -u amazon-ssm-agent -f`, and the installer's own
+`/var/log/lapcounter-install.log`.
+
 ## Hardware
 
 Parts list, loop wiring and an ASCII schematic: [docs/hardware.md](docs/hardware.md).
@@ -202,6 +304,8 @@ Parts list, loop wiring and an ASCII schematic: [docs/hardware.md](docs/hardware
 | `files/race-portal` | Port 80 captive portal / proxy to the app (installed to `/usr/local/sbin`) |
 | `files/openstint-learn` | Transponder learning helper (installed to `/usr/local/bin`) |
 | `files/lapcounter-status` | Console / LCD status screen (installed to `/usr/local/sbin`) |
+| `files/lapcounter-ssm-register` | Registers the Pi with AWS Systems Manager ([Remote updates](#remote-updates-aws-systems-manager)) |
+| `.github/workflows/update-lapcounter.yml` | Re-runs the installer on the Pis through Systems Manager after a merge, or by hand |
 | `tests/` | pytest for the two helpers |
 | `docs/hardware.md` | Parts list and loop wiring |
 | `.github/workflows/` | CI (tests, shellcheck) and publishing |
