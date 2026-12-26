@@ -6,7 +6,11 @@ and the lap counter app.
 
 The app (lapd + web UI) lives in
 [RCRaceHQ-LapCounter-App](https://github.com/SturgeonTechnologies/RCRaceHQ-LapCounter-App)
-and ships as a public container image, `ghcr.io/sturgeontechnologies/rcracehq-lapcounter`.
+(a source snapshot from November 2026) and ships as a public container image,
+`ghcr.io/sturgeontechnologies/rcracehq-lapcounter`, which is newer.
+
+How to use it once it's running:
+[Lap counter docs](https://www.rcracehq.com/docs/lap-counter).
 The optional RF front-end board is in
 [RCRaceHQ-LapCounter-HAT](https://github.com/SturgeonTechnologies/RCRaceHQ-LapCounter-HAT).
 
@@ -18,21 +22,23 @@ shared transponder library need an RC Race HQ club to pair with
 
 Image the Pi with **Raspberry Pi OS Lite (64-bit, Trixie)**, the recommended
 OS. Ubuntu 24.04+ arm64 works too, but the first install takes longer (OpenStint
-is built from source) and it has more moving parts (netplan, A/B boot). Then plug in Ethernet and the RTL-SDR, then log in as your normal user and run:
+is built from source) and it has more moving parts (netplan, A/B boot). Plug in
+Ethernet and the RTL-SDR (not needed if you'll read a MyLaps RC4 decoder over the
+network: Settings → Decoder), log in as your normal user and run:
 
 ```bash
-curl -fsSL https://www.rcracehq.com/lapcounter/install.sh | sudo bash
+curl -fsSL https://raw.githubusercontent.com/SturgeonTechnologies/RCRaceHQ-LapCounter-Install/main/install.sh | sudo bash
 ```
 
-That copy is published from `main` after CI passes, pinned to that commit (see
-[Publishing](#publishing-the-installer)). Straight from GitHub works too:
-`curl -fsSL https://raw.githubusercontent.com/SturgeonTechnologies/RCRaceHQ-LapCounter-Install/main/install.sh | sudo bash`.
+That's the script on `main`, straight from this repo. (A copy is meant to live at
+`https://www.rcracehq.com/lapcounter/install.sh`, but that address isn't serving yet: see
+[Publishing](#publishing-the-installer).)
 
 Options go after `bash -s --`:
 
 ```bash
 # no event Wi-Fi, a specific build
-curl -fsSL https://www.rcracehq.com/lapcounter/install.sh \
+curl -fsSL https://raw.githubusercontent.com/SturgeonTechnologies/RCRaceHQ-LapCounter-Install/main/install.sh \
   | sudo bash -s -- --no-ap sha-1a2b3c4
 ```
 
@@ -72,8 +78,8 @@ the **RC Race Event** Wi-Fi, tap **Continue** on the welcome page, or open `http
 ## Standalone license
 
 A lap counter can run without a club link on RC Race HQ with a standalone
-license (`/var/lib/lapcounter/license.json`, see the app's
-`docs/standalone-license.md`). A license includes updates released up to its
+license (`/var/lib/lapcounter/license.json`; how to buy and activate one is in the
+[lap counter docs](https://www.rcracehq.com/docs/lap-counter#standalone)). A license includes updates released up to its
 *updates until* date. Re-running the installer is still how you update, but on a
 licensed Pi it won't move to a build released after that date: it keeps the
 build you have and says so. Renew updates on RC Race HQ (Account → My licenses),
@@ -95,7 +101,7 @@ Pi 5; a Pi Zero 2 W is too slow for Chromium). Image it with Raspberry Pi OS
 network once, and run:
 
 ```bash
-curl -fsSL https://www.rcracehq.com/lapcounter/install.sh | sudo bash -s -- --display
+curl -fsSL https://raw.githubusercontent.com/SturgeonTechnologies/RCRaceHQ-LapCounter-Install/main/install.sh | sudo bash -s -- --display
 ```
 
 It installs Chromium and [cage](https://github.com/cage-kiosk/cage) and saves
@@ -139,7 +145,7 @@ It replaces the login prompt on tty1; press Alt+F2 for a login. Logs:
 A 3.5" SPI LCD on the GPIO header makes the Pi show its status with no monitor:
 
 ```bash
-curl -fsSL https://www.rcracehq.com/lapcounter/install.sh | sudo bash -s -- --lcd waveshare35a
+curl -fsSL https://raw.githubusercontent.com/SturgeonTechnologies/RCRaceHQ-LapCounter-Install/main/install.sh | sudo bash -s -- --lcd waveshare35a
 sudo reboot
 ```
 
@@ -198,6 +204,7 @@ Parts list, loop wiring and an ASCII schematic: [docs/hardware.md](docs/hardware
 | `files/lapcounter-status` | Console / LCD status screen (installed to `/usr/local/sbin`) |
 | `tests/` | pytest for the two helpers |
 | `docs/hardware.md` | Parts list and loop wiring |
+| `.github/workflows/` | CI (tests, shellcheck) and publishing |
 
 ## What runs on a finished Pi
 
@@ -206,6 +213,7 @@ Parts list, loop wiring and an ASCII schematic: [docs/hardware.md](docs/hardware
 | OpenStint decoder | `openstint.service` | ZeroMQ PUB :5556 | `/var/lib/openstint/*.rc4` |
 | lapd | container `lapcounter-lapd-1` | reads :5556 | `/var/lib/lapcounter/lapcounter.db` |
 | web | container `lapcounter-web-1` (gunicorn) | 127.0.0.1:8080 (Pi only; use :80) | same DB |
+| syncd | container `lapcounter-syncd-1` | — | same DB; ends heats on time, and on a linked Pi sends results, laps, check-ins and learned transponders to RC Race HQ |
 | pa (Pi audio jack) | container `lapcounter-pa-1`, only if the Pi has sound and the build has it | — | plays race audio on the 3.5 mm jack + HDMI when switched on from Admin → Race audio |
 | Event hotspot | NetworkManager `race-hotspot`, `race-portal-firewall.service` | — | — |
 | Captive portal | `race-portal.service` | :80 | welcome page (Continue turns on internet for 12 h), then the app at `http://race.rcracehq.com/`, `http://race/` and `http://<pi>.local/`. Staff and display pages (`/kiosk`, `/overlay`, `/tv`, ...) skip the welcome page. |
@@ -232,6 +240,11 @@ two years after its release). Plain-language summary: [LICENSING.md](LICENSING.m
 "RC Race HQ" is a trademark of Sturgeon Technologies LLC.
 
 ## Publishing the installer
+
+> **Not working yet (Dec 2026).** Every publish run has failed at the AWS sign-in,
+> so the rcracehq.com address answers 403. Its AWS role needs redeploying (RCRaceHQ
+> `docs/aws-permissions.md`), then this workflow re-running. Until then use the
+> GitHub address above.
 
 `.github/workflows/publish.yml` runs after CI passes on `main`. It:
 

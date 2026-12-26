@@ -4,7 +4,7 @@ Everything needed to build one lap counter kit (one per track), plus the
 burst-detector HAT and how it is wired.
 
 The HAT design files (KiCad, gerbers, JLCPCB BOM/CPL, schematic PDF) live in the
-app repo:
+HAT repo:
 [RCRaceHQ-LapCounter-HAT/burst-detector-hat](https://github.com/SturgeonTechnologies/RCRaceHQ-LapCounter-HAT/tree/main/burst-detector-hat).
 Part values below are copied from its `tools/design.py`, which generates the
 schematic, board and BOM. If they ever disagree, `design.py` wins.
@@ -26,6 +26,10 @@ schematic, board and BOM. If they ever disagree, `design.py` wins.
 ---
 
 ## 1. Kit BOM (off the shelf)
+
+Already have a MyLaps RC4 decoder at the line? The lap counter can read it over the
+network instead (Settings → Decoder), and you need only the Pi, its power supply and
+a microSD card, not the SDR, balun or loop.
 
 Quantities are per kit.
 
@@ -87,7 +91,7 @@ runs today).
 
 65 × 56.5 mm Pi 4 HAT, 2 layers, 1.6 mm, HASL. All SMD parts are top side.
 
-**Ordering at JLCPCB** (files in the app repo under `hardware/burst-detector-hat/fab/`):
+**Ordering at JLCPCB** (files in the HAT repo under [`burst-detector-hat/fab/`](https://github.com/SturgeonTechnologies/RCRaceHQ-LapCounter-HAT/tree/main/burst-detector-hat/fab)):
 
 1. Upload `burst_detector_hat_gerbers.zip`. Keep the defaults: 2 layers, 1.6 mm, HASL.
 2. Turn on **PCB Assembly**, top side. Upload `bom_jlcpcb.csv` and `cpl_jlcpcb.csv`.
