@@ -140,6 +140,44 @@ same information as coloured text.
 It replaces the login prompt on tty1; press Alt+F2 for a login. Logs:
 `journalctl -u lapcounter-status`.
 
+### Touchscreen
+
+When a touchscreen is found, the status screen becomes a touch UI with four
+tabs along the bottom: **Status**, **Passes**, **RD QR** and **System**. This
+includes a DSI or HDMI touch panel such as the BigTreeTech CM touchscreen,
+which the screen detection otherwise treats like HDMI. The tabs are laid out
+in fractions of the screen, so they fit 480x320 and scale to larger panels.
+Touch is read straight from `/dev/input/event*` with the Python standard
+library (multitouch and single-touch); no X11, Wayland, browser or extra
+package is needed. A screen plugged in later is picked up within a few
+seconds. With no touch device, every screen draws what it did before.
+
+- **Status:** the usual dashboard, above the tab bar.
+- **Passes:** the latest transponder passes, newest first, refreshed about
+  once a second: transponder ID, racer name when the current race knows it,
+  time and age, and signal (rssi, plus hits when present).
+- **RD QR:** a large QR code for the Race Director page at `http://<eth0-ip>/`,
+  with the URL printed below it. If there is no wired address it uses another
+  network address, or says "No wired address". When an event is checked out, a
+  button switches to the event's public QR code.
+- **System:** **Safe Reboot**, **Safe Shutdown**, **Restart Decoder**
+  (`openstint.service`) and **Restart App** (`docker compose restart` in
+  `/opt/lapcounter`). Each asks for **Confirm** or **Cancel**, and the question
+  goes away after 10 seconds. The result is shown on the tab and logged to
+  `journalctl -u lapcounter-status`.
+
+If an SPI LCD and another screen are both connected, the touch UI goes on the
+other screen and the LCD keeps its dashboard.
+
+`STATUS_TOUCH=off` in the service turns touch off, `STATUS_TOUCH=on` shows the
+touch UI even when no touch device is found, and
+`STATUS_TOUCH_DEV=/dev/input/eventN` uses one specific input device.
+
+**No Wi-Fi hardware.** When the Pi has no `wlan*` interface (for example a
+BigTreeTech CM wired into a router), the Wi-Fi section is left off the
+dashboard, the text screen and the HDMI bottom strip. Pis with `wlan0` show
+Wi-Fi as before.
+
 ### Small LCD
 
 A 3.5" SPI LCD on the GPIO header makes the Pi show its status with no monitor:

@@ -19,6 +19,15 @@ def _load():
 
 ls = _load()
 
+import pytest  # noqa: E402
+
+
+@pytest.fixture(autouse=True)
+def pi_with_wifi(monkeypatch):
+    """The original tests describe a Pi that has wlan0, where the Wi-Fi
+    section is shown. Tests for the no-Wi-Fi case override this."""
+    monkeypatch.setattr(ls, "wifi_hardware_present", lambda: True)
+
 
 def healthy(**kw):
     base = dict(host="race-pi", wired_ip="192.168.1.20", wired_link=True, internet=True,
@@ -112,8 +121,6 @@ def test_paint_marks_problems_red():
 
 
 # ── Graphics ────────────────────────────────────────────────────────────────
-
-import pytest  # noqa: E402
 
 PIL = pytest.importorskip("PIL")
 
@@ -343,3 +350,489 @@ def test_collect_keeps_only_http_event_links(monkeypatch):
     for ev, kept in ((EVENT, True), ({**EVENT, "eventUrl": "javascript:x"}, False), (None, False)):
         monkeypatch.setattr(ls, "get_json", lambda path, ev=ev: {"event": ev} if path == "/api/event/current" else answers.get(path))
         assert (ls.collect().event is not None) is kept
+
+
+# ── Touch controls (#115) ───────────────────────────────────────────────────
+
+import os  # noqa: E402
+import struct as _struct  # noqa: E402
+
+BITS = _struct.calcsize("@L") * 8
+
+
+def _bitmap(*bits):
+    value = 0
+    for b in bits:
+        value |= 1 << b
+    words = []
+    v = value
+    while True:
+        words.append(v & ((1 << BITS) - 1))
+        v >>= BITS
+        if not v:
+            break
+    width = BITS // 4
+    return " ".join(f"{w:0{width}x}" for w in reversed(words))
+
+
+def _input_dev(tmp_path, n, abs_bits=(), key_bits=(), props=None, present=True):
+    dev = tmp_path / "sys/class/input" / f"event{n}" / "device"
+    (dev / "capabilities").mkdir(parents=True)
+    (dev / "capabilities/abs").write_text(_bitmap(*abs_bits))
+    (dev / "capabilities/key").write_text(_bitmap(*key_bits))
+    if props is not None:
+        (dev / "properties").write_text(_bitmap(*props))
+    inp = tmp_path / "input"
+    inp.mkdir(exist_ok=True)
+    if present:
+        (inp / f"event{n}").write_bytes(b"")
+
+
+def _events(*records):
+    return b"".join(ls.EVENT_STRUCT.pack(0, 0, t, c, v) for t, c, v in records)
+
+
+def test_parse_bitmap_words():
+    assert ls.parse_bitmap(_bitmap(0, 1, 53, 54)) == (1 | 2 | 1 << 53 | 1 << 54)
+    assert ls.parse_bitmap("") == 0
+    assert ls.parse_bitmap("zz") == 0
+
+
+def test_classify_multitouch_single_touch_and_others():
+    mt = ls.parse_bitmap(_bitmap(ls.ABS_MT_POSITION_X, ls.ABS_MT_POSITION_Y))
+    st_abs = ls.parse_bitmap(_bitmap(ls.ABS_X, ls.ABS_Y))
+    touch = ls.parse_bitmap(_bitmap(ls.BTN_TOUCH))
+    assert ls.classify_input(mt, 0) == "mt"
+    assert ls.classify_input(st_abs, touch) == "st"
+    assert ls.classify_input(st_abs, 0) is None  # joystick axes, no BTN_TOUCH
+    assert ls.classify_input(0, ls.parse_bitmap(_bitmap(30))) is None  # keyboard
+    # Touchpad: MT axes but a pointer, not direct.
+    assert ls.classify_input(mt, touch, ls.parse_bitmap(_bitmap(0))) is None
+    assert ls.classify_input(mt, touch, ls.parse_bitmap(_bitmap(1))) == "mt"
+
+
+def test_find_touch_devices(tmp_path, monkeypatch):
+    monkeypatch.setattr(ls, "SYS", tmp_path / "sys")
+    _input_dev(tmp_path, 0, key_bits=(30, 31))  # keyboard
+    _input_dev(tmp_path, 1, abs_bits=(0, 1), key_bits=(ls.BTN_TOUCH,))  # resistive
+    _input_dev(tmp_path, 2, abs_bits=(ls.ABS_MT_POSITION_X, ls.ABS_MT_POSITION_Y), props=(1,))
+    _input_dev(tmp_path, 3, abs_bits=(ls.ABS_MT_POSITION_X, ls.ABS_MT_POSITION_Y), present=False)
+    got = ls.find_touch_devices(tmp_path / "input", tmp_path / "sys", override="")
+    names = [(pathlib.Path(p).name, k) for p, k in got]
+    assert names == [("event1", "st"), ("event2", "mt")]
+
+
+def test_find_touch_devices_none_and_override(tmp_path, monkeypatch):
+    monkeypatch.setattr(ls, "SYS", tmp_path / "sys")
+    assert ls.find_touch_devices(tmp_path / "input", tmp_path / "sys", override="") == []
+    dev = tmp_path / "event9"
+    assert ls.find_touch_devices(override=str(dev)) == []
+    dev.write_bytes(b"")
+    assert ls.find_touch_devices(override=str(dev)) == [(str(dev), "mt")]
+
+
+def test_input_event_layout_matches_kernel():
+    assert ls.EVENT_STRUCT.size == 2 * _struct.calcsize("@l") + 8
+    assert ls.eviocgabs(ls.ABS_X) == (2 << 30) | (24 << 16) | (ord("E") << 8) | 0x40
+
+
+def test_scale_axis():
+    assert ls.scale_axis(0, 0, 4095, 480) == 0
+    assert ls.scale_axis(4095, 0, 4095, 480) == 479
+    assert ls.scale_axis(2048, 0, 4095, 481) == 240
+    assert ls.scale_axis(9999, 0, 4095, 480) == 479
+    assert ls.scale_axis(5, 10, 10, 480) == 0
+
+
+def test_multitouch_protocol_b_tap_on_release_scaled():
+    p = ls.TouchParser("mt", 480, 320, (0, 4095), (0, 4095))
+    data = _events((ls.EV_ABS, ls.ABS_MT_SLOT, 0),
+                   (ls.EV_ABS, ls.ABS_MT_TRACKING_ID, 7),
+                   (ls.EV_ABS, ls.ABS_MT_POSITION_X, 4095),
+                   (ls.EV_ABS, ls.ABS_MT_POSITION_Y, 0),
+                   (ls.EV_KEY, ls.BTN_TOUCH, 1),
+                   (ls.EV_SYN, ls.SYN_REPORT, 0))
+    assert p.feed_bytes(data, 1.0) == []  # nothing until release
+    up = _events((ls.EV_ABS, ls.ABS_MT_TRACKING_ID, -1),
+                 (ls.EV_KEY, ls.BTN_TOUCH, 0),
+                 (ls.EV_SYN, ls.SYN_REPORT, 0))
+    assert p.feed_bytes(up, 1.1) == [(479, 0)]
+    # Debounce: a second tap right away is dropped.
+    assert p.feed_bytes(data, 1.15) == []
+    assert p.feed_bytes(up, 1.2) == []
+    assert p.feed_bytes(data, 2.0) == []
+    assert p.feed_bytes(up, 2.1) == [(479, 0)]
+
+
+def test_multitouch_protocol_a_release_on_empty_frame():
+    p = ls.TouchParser("mt", 800, 480, (0, 799), (0, 479))
+    down = _events((ls.EV_ABS, ls.ABS_MT_POSITION_X, 100),
+                   (ls.EV_ABS, ls.ABS_MT_POSITION_Y, 200),
+                   (ls.EV_SYN, ls.SYN_MT_REPORT, 0),
+                   (ls.EV_ABS, ls.ABS_MT_POSITION_X, 700),  # second finger ignored
+                   (ls.EV_ABS, ls.ABS_MT_POSITION_Y, 400),
+                   (ls.EV_SYN, ls.SYN_MT_REPORT, 0),
+                   (ls.EV_SYN, ls.SYN_REPORT, 0))
+    assert p.feed_bytes(down, 1.0) == []
+    up = _events((ls.EV_SYN, ls.SYN_REPORT, 0))
+    assert p.feed_bytes(up, 1.2) == [(100, 200)]
+
+
+def test_single_touch_tap():
+    p = ls.TouchParser("st", 1024, 600, (0, 1023), (0, 599))
+    data = _events((ls.EV_KEY, ls.BTN_TOUCH, 1), (ls.EV_ABS, ls.ABS_X, 512),
+                   (ls.EV_ABS, ls.ABS_Y, 599), (ls.EV_SYN, ls.SYN_REPORT, 0))
+    assert p.feed_bytes(data, 0.0) == []
+    assert p.feed_bytes(_events((ls.EV_KEY, ls.BTN_TOUCH, 0), (ls.EV_SYN, ls.SYN_REPORT, 0)), 0.5) == [(512, 599)]
+
+
+def test_partial_event_bytes_ignored():
+    p = ls.TouchParser("st", 100, 100, (0, 99), (0, 99))
+    assert p.feed_bytes(b"\0\0\0", 0.0) == []
+
+
+def test_touch_input_survives_missing_and_removed_devices(tmp_path, monkeypatch):
+    monkeypatch.setattr(ls, "SYS", tmp_path / "sys")
+    monkeypatch.setattr(ls, "INPUT_DIR", tmp_path / "input")
+    monkeypatch.setattr(ls, "TOUCH_DEV", "")
+    t = ls.TouchInput(480, 320)
+    t.scan(0.0)
+    assert t.devices == {} and t.fds() == []
+    assert t.read_taps() == []
+    _input_dev(tmp_path, 0, abs_bits=(ls.ABS_MT_POSITION_X, ls.ABS_MT_POSITION_Y))
+    t.scan(1.0)  # throttled: no rescan yet
+    assert t.devices == {}
+    t.scan(10.0)
+    assert len(t.devices) == 1
+    # The node isn't a real evdev device here: reading it must not raise.
+    t.read_taps()
+    # Unplugged: dropped on the next scan, and reads stay safe.
+    (tmp_path / "input/event0").unlink()
+    t.scan(20.0)
+    assert t.devices == {}
+    assert t.read_taps() == []
+    t.close()
+
+
+def test_touch_input_skips_unopenable_device(tmp_path, monkeypatch):
+    monkeypatch.setattr(ls, "SYS", tmp_path / "sys")
+    monkeypatch.setattr(ls, "INPUT_DIR", tmp_path / "input")
+    monkeypatch.setattr(ls, "TOUCH_DEV", "")
+    _input_dev(tmp_path, 0, abs_bits=(ls.ABS_MT_POSITION_X, ls.ABS_MT_POSITION_Y))
+    real_open = os.open
+
+    def deny(path, flags, *a):
+        if str(path).endswith("event0"):
+            raise PermissionError(path)
+        return real_open(path, flags, *a)
+    monkeypatch.setattr(ls.os, "open", deny)
+    t = ls.TouchInput(480, 320)
+    t.scan(0.0)
+    assert t.devices == {}
+
+
+def test_touch_forced_modes(monkeypatch):
+    monkeypatch.setattr(ls, "TOUCH_MODE", "off")
+    assert ls.touch_forced() is False
+    monkeypatch.setattr(ls, "TOUCH_MODE", "on")
+    assert ls.touch_forced() is True
+    monkeypatch.setattr(ls, "TOUCH_MODE", "auto")
+    assert ls.touch_forced() is None
+
+
+def test_touch_screens_placement():
+    assert ls.touch_screens(["hdmi"], False) == [False]
+    assert ls.touch_screens(["hdmi"], True) == [True]  # DSI/HDMI touch panel
+    assert ls.touch_screens(["lcd"], True) == [True]
+    assert ls.touch_screens(["hdmi", "lcd"], True) == [True, False]
+    assert ls.touch_screens(["hdmi", "lcd"], False) == [False, False]
+
+
+def test_no_touch_output_unchanged(monkeypatch):
+    st = healthy()
+    fb = type("FB", (), {"width": 1280, "height": 720})()
+    assert ls.touch_screens(["hdmi"], False) == [False]
+    assert ls.draw_for(st, fb, "hdmi").tobytes() == ls.draw_hdmi(st, 1280, 720).tobytes()
+    assert ls.draw_for(st, fb, "lcd").tobytes() == ls.draw_screen(st).tobytes()
+
+
+@pytest.mark.parametrize("size", [(480, 320), (800, 480), (1024, 600), (1280, 800)])
+def test_tab_hit_testing(size):
+    w, h = size
+    rects = ls.tab_rects(w, h)
+    assert list(rects) == ["status", "passes", "rdqr", "system"]
+    bar = ls.tab_bar_height(h)
+    assert bar >= 48 or h < 320
+    if size == (480, 320):
+        assert bar >= 48
+    for i, tab in enumerate(ls.TABS):
+        x = int((i + 0.5) * w / 4)
+        assert ls.tab_at(x, h - 1, w, h) == tab
+        assert ls.tab_at(x, h - bar, w, h) == tab
+    assert ls.tab_at(10, h - bar - 1, w, h) is None
+    assert rects["system"][2] == w
+
+
+def test_tab_navigation():
+    ui = ls.TouchUI(clock=lambda: 0.0)
+    w, h = 480, 320
+    for i, tab in enumerate(ls.TABS):
+        ui.tap(int((i + 0.5) * w / 4), h - 5, w, h)
+        assert ui.tab == tab
+    ui.tap(10, 10, w, h)
+    assert ui.tab == "system"
+
+
+# Wi-Fi auto-hide
+
+def test_wifi_hidden_without_wlan(tmp_path, monkeypatch):
+    monkeypatch.undo()
+    net = tmp_path / "sys/class/net"
+    net.mkdir(parents=True)
+    (net / "eth0").mkdir()
+    (net / "lo").mkdir()
+    monkeypatch.setattr(ls, "SYS", tmp_path / "sys")
+    assert ls.wifi_hardware_present() is False
+    st = healthy(wifi_on=False)
+    assert "Wi-Fi" not in text(st)
+    assert "Wired  192.168.1.20" in text(st)
+    assert not any("Wi-Fi" in t for t, _ in ls.status_strip(healthy()))
+    assert "Event Wi-Fi is down" not in ls.problems(healthy(wifi_up=False))
+    (net / "wlan0").mkdir()
+    assert ls.wifi_hardware_present() is True
+    assert "event Wi-Fi off" in text(st)
+    assert any("RC Race Event" in t for t, _ in ls.status_strip(healthy()))
+    assert "Event Wi-Fi is down" in ls.problems(healthy(wifi_up=False))
+
+
+def test_wifi_hidden_dashboard_differs_only_in_network_card(monkeypatch):
+    shown = ls.draw_screen(healthy(wifi_on=False), now=0)
+    monkeypatch.setattr(ls, "wifi_hardware_present", lambda: False)
+    hidden = ls.draw_screen(healthy(wifi_on=False), now=0)
+    assert shown.tobytes() != hidden.tobytes()
+    # Outside the Wi-Fi rows of the network card the image is identical.
+    from PIL import ImageChops
+    diff = ImageChops.difference(shown, hidden).getbbox()
+    assert diff is not None and diff[0] >= 8 and diff[2] <= 236 and diff[1] >= 110 and diff[3] <= 182
+
+
+# Passes
+
+LIVE = {"decoder": {}, "passings": [
+    {"id": 1, "transponder": "111", "kind": "lap", "rssi": -50, "hits": 3, "received_at_ms": 1_000_000},
+    {"id": 2, "transponder": "222", "kind": "lap", "rssi": -60, "hits": None, "received_at_ms": 1_002_000},
+    {"id": 3, "transponder": "333", "kind": "lap", "rssi": -55, "hits": 2, "received_at_ms": 1_004_000},
+]}
+RACE_NAMES = {"phase": "running", "standings": [{"transponder": "222", "racerName": "Riley"}]}
+
+
+def test_pass_rows_newest_first_with_names():
+    rows = ls.pass_rows(LIVE, RACE_NAMES)
+    assert [r["transponder"] for r in rows] == ["333", "222", "111"]
+    assert rows[1]["name"] == "Riley"
+    assert rows[0]["name"] == ""
+    assert rows[2]["hits"] == 3 and rows[1]["hits"] is None
+    assert len(ls.pass_rows({"passings": [dict(LIVE["passings"][0], id=i) for i in range(30)]}, None)) == 10
+
+
+def test_pass_rows_missing_app():
+    assert ls.pass_rows(None, None) is None
+    assert ls.pass_rows({"passings": []}, None) == []
+
+
+def test_age_text():
+    assert ls.age_text(1000, 4000) == "3 s ago"
+    assert ls.age_text(0, 125_000) == "2 min ago"
+    assert ls.age_text(None, 0) == ""
+
+
+def _said(monkeypatch):
+    said = []
+    from PIL import ImageDraw
+    orig = ImageDraw.ImageDraw.text
+    monkeypatch.setattr(ImageDraw.ImageDraw, "text",
+                        lambda self, xy, txt, *a, **kw: (said.append(str(txt)), orig(self, xy, txt, *a, **kw))[1])
+    return said
+
+
+@pytest.mark.parametrize("size", [(480, 320), (1024, 600)])
+def test_passes_tab_rendering(monkeypatch, size):
+    said = _said(monkeypatch)
+    ui = ls.TouchUI()
+    ui.tab = "passes"
+    ui.passes = ls.pass_rows(LIVE, RACE_NAMES)
+    img = ls.draw_touch(healthy(), ui, *size, now=0, now_ms=1_007_000)
+    assert img.size == size
+    assert "Riley" in said and "222" in said and any("3 s ago" in s for s in said)
+    for label in ("Status", "Passes", "RD QR", "System"):
+        assert label in said
+    said.clear()
+    ui.passes = []
+    ls.draw_touch(healthy(), ui, *size, now=0)
+    assert "No passes yet. Hold a car over the loop." in said
+    said.clear()
+    ui.passes = None
+    ls.draw_touch(healthy(), ui, *size, now=0)
+    assert "App not answering" in said
+
+
+def test_fetch_passes_unreachable(monkeypatch):
+    monkeypatch.setattr(ls, "get_json", lambda path: None)
+    assert ls.fetch_passes() is None
+    monkeypatch.setattr(ls, "get_json", lambda path: LIVE if path == "/api/live" else RACE_NAMES)
+    assert ls.fetch_passes()[1]["name"] == "Riley"
+
+
+def test_passes_refresh_about_once_a_second(monkeypatch):
+    calls = []
+    monkeypatch.setattr(ls, "fetch_passes", lambda: calls.append(1) or [])
+    now = [0.0]
+    ui = ls.TouchUI(clock=lambda: now[0])
+    ui.tab = "passes"
+    ui.refresh_passes()
+    ui.refresh_passes()
+    now[0] = 1.0
+    ui.refresh_passes()
+    assert len(calls) == 2
+    assert ui.next_wake(2.0) == 1.0
+
+
+# RD QR
+
+def test_rd_url_and_fallback():
+    assert ls.rd_url(healthy(), fallback=lambda: "10.0.0.9") == "http://192.168.1.20/"
+    assert ls.rd_url(healthy(wired_ip=None), fallback=lambda: "10.0.0.9") == "http://10.0.0.9/"
+    assert ls.rd_url(healthy(wired_ip=None), fallback=lambda: None) is None
+
+
+@pytest.mark.parametrize("size", [(480, 320), (1024, 600)])
+def test_rdqr_rendering(monkeypatch, size):
+    pytest.importorskip("qrcode")
+    said = _said(monkeypatch)
+    ui = ls.TouchUI()
+    ui.tab = "rdqr"
+    ls.QR_CACHE.clear()
+    img = ls.draw_touch(healthy(), ui, *size, now=0)
+    assert img.size == size
+    assert "http://192.168.1.20/" in said
+    assert "Event QR" not in said  # no event checked out
+    assert dict((c, n) for n, c in img.getcolors(1 << 24)).get((255, 255, 255), 0) > 500
+    said.clear()
+    ls.draw_touch(healthy(event=EVENT), ui, *size, now=0)
+    assert "Event QR" in said and "http://192.168.1.20/" in said
+    # Toggle to the event QR.
+    x0, y0, x1, y1 = ls.rdqr_toggle_rect(*size)
+    ui.tap((x0 + x1) // 2, (y0 + y1) // 2, *size, has_event=True)
+    assert ui.rd_event
+    said.clear()
+    ls.draw_touch(healthy(event=EVENT), ui, *size, now=0)
+    assert EVENT["eventUrl"] in said
+    # Without an event the toggle does nothing.
+    ui2 = ls.TouchUI()
+    ui2.tab = "rdqr"
+    ui2.tap((x0 + x1) // 2, (y0 + y1) // 2, *size, has_event=False)
+    assert not ui2.rd_event
+
+
+def test_rdqr_no_wired_address(monkeypatch):
+    said = _said(monkeypatch)
+    monkeypatch.setattr(ls, "other_ipv4", lambda: None)
+    ui = ls.TouchUI()
+    ui.tab = "rdqr"
+    ls.draw_touch(healthy(wired_ip=None), ui, 480, 320, now=0)
+    assert "No wired address" in said
+
+
+# System
+
+class _Res:
+    def __init__(self, rc=0, err=""):
+        self.returncode, self.stderr = rc, err
+
+
+def _system_ui(calls, clock=None):
+    def runner(cmd, cwd):
+        calls.append((cmd, cwd))
+        return _Res()
+    return ls.TouchUI(clock=clock or (lambda: 0.0), runner=runner, spawn=lambda fn: fn())
+
+
+def _centre(rect):
+    return (rect[0] + rect[2]) // 2, (rect[1] + rect[3]) // 2
+
+
+@pytest.mark.parametrize("size", [(480, 320), (1024, 600)])
+def test_system_two_tap_confirm_runs_exact_commands(size):
+    calls = []
+    ui = _system_ui(calls)
+    ui.tab = "system"
+    rects = ls.system_button_rects(*size)
+    confirm = ls.confirm_rects(*size)
+    expected = {
+        "reboot": (["systemctl", "reboot"], None),
+        "poweroff": (["systemctl", "poweroff"], None),
+        "decoder": (["systemctl", "restart", "openstint.service"], None),
+        "app": (["docker", "compose", "restart"], ls.COMPOSE_DIR),
+    }
+    for action, want in expected.items():
+        ui.tap(*_centre(rects[action]), *size)
+        assert ui.pending == action
+        assert calls == []  # first tap never runs anything
+        ui.tap(*_centre(confirm["confirm"]), *size)
+        assert ui.pending is None
+        assert calls.pop() == want
+    assert ls.COMPOSE_DIR == "/opt/lapcounter"
+
+
+def test_system_cancel_and_timeout():
+    calls = []
+    now = [0.0]
+    ui = _system_ui(calls, clock=lambda: now[0])
+    ui.tab = "system"
+    size = (480, 320)
+    rects = ls.system_button_rects(*size)
+    confirm = ls.confirm_rects(*size)
+    ui.tap(*_centre(rects["reboot"]), *size)
+    ui.tap(*_centre(confirm["cancel"]), *size)
+    assert ui.pending is None and calls == []
+    ui.tap(*_centre(rects["poweroff"]), *size)
+    now[0] = 10.5
+    ui.expire()
+    assert ui.pending is None and calls == []  # expired: nothing ran
+    # A late Confirm lands on the buttons again and only arms, never runs.
+    ui.tap(*_centre(confirm["confirm"]), *size)
+    assert calls == []
+    ui.pending = None
+    ui.tap(*_centre(rects["poweroff"]), *size)
+    ui.tap(int(3.5 * size[0] / 4), size[1] - 2, *size)  # switching tabs cancels
+    assert ui.pending is None and calls == []
+
+
+def test_system_reports_failure():
+    ui = ls.TouchUI(runner=lambda cmd, cwd: _Res(1, "Failed to restart\n"), spawn=lambda fn: fn())
+    ui.execute("decoder")
+    assert ui.message.startswith("Restart Decoder failed (1)")
+
+    def boom(cmd, cwd):
+        raise FileNotFoundError("docker")
+    ui.runner = boom
+    ui.execute("app")
+    assert "failed" in ui.message
+
+
+@pytest.mark.parametrize("size", [(480, 320), (1024, 600)])
+def test_touch_tabs_render_at_screen_size(monkeypatch, size):
+    said = _said(monkeypatch)
+    ui = ls.TouchUI(clock=lambda: 0.0)
+    for tab in ls.TABS:
+        ui.tab = tab
+        img = ls.draw_touch(healthy(), ui, *size, now=0)
+        assert img.size == size and img.mode == "RGB"
+    ui.tab = "system"
+    ui.pending = "reboot"
+    ls.draw_touch(healthy(), ui, *size, now=0)
+    assert "Reboot?" in said and "Confirm" in said and "Cancel" in said
+    said.clear()
+    ui.pending = "poweroff"
+    ls.draw_touch(healthy(), ui, *size, now=0)
+    assert "Shut down?" in said
