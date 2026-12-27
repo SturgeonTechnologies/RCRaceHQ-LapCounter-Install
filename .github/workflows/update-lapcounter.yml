@@ -1,0 +1,72 @@
+name: update-lapcounter
+
+# Re-runs install.sh on the lap counters through AWS Systems Manager, so a
+# merge reaches the Pi at the track without SSH:
+#
+#   - after CI passes on a merge to main: install.sh from that exact commit
+#     (raw GitHub, pinned by SHA), app build kept as it is (Tag=current).
+#     It doesn't wait for `publish`, so it works even while publishing to
+#     rcracehq.com is down.
+#   - by hand (Actions -> update-lapcounter -> Run workflow, works from the
+#     GitHub phone app): pick the app build, an installer branch/commit to try
+#     before merging, or force an update during a heat
+#
+# Targets every managed node tagged Role=lapcounter in the account, one at a
+# time. install.sh --unattended keeps each Pi's own options and refuses to
+# start while a heat is on track (unless Force=yes).
+#
+# Off until the repo variable LAPCOUNTER_SSM_ROLE_ARN is set (the DeployRoleArn
+# output of RCRaceHQ infrastructure/lapcounter-ssm.yml). Delete it to turn
+# automatic updates off again. Setup: README "Remote updates".
+
+on:
+  workflow_run:
+    workflows: [ci]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "App build: current (keep), latest, sha-1a2b3c4 or v1.2.3"
+        default: current
+      install_ref:
+        description: "Installer: main, a branch/commit of this repo, or published (rcracehq.com copy)"
+        default: main
+      force:
+        description: "Update even while a heat is on track"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: lapcounter-ssm-update
+  cancel-in-progress: false
+
+jobs:
+  update:
+    if: >-
+      vars.LAPCOUNTER_SSM_ROLE_ARN != '' &&
+      (github.event_name == 'workflow_dispatch' ||
+       (github.event.workflow_run.conclusion == 'success' &&
+        github.event.workflow_run.event == 'push'))
+    runs-on: ubuntu-latest
+    environment: lapcounter-deploy
+    timeout-minutes: 45
+    env:
+      AWS_REGION: ${{ vars.LAPCOUNTER_SSM_REGION || 'us-west-2' }}
+      TAG: ${{ inputs.tag || 'current' }}
+      INSTALL_REF: ${{ inputs.install_ref || github.event.workflow_run.head_sha || 'main' }}
+      FORCE: ${{ inputs.force && 'yes' || 'no' }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.LAPCOUNTER_SSM_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Update lap counters
+        run: .github/scripts/ssm-update.sh

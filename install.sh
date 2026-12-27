@@ -27,6 +27,7 @@
 #   [TAG]                Image build to install: latest (default), sha-1a2b3c4,
 #                        1a2b3c4 or v1.2.3. "latest" is resolved to its exact
 #                        build, and the Pi stays on that build until you re-run.
+#                        "current" keeps the build this Pi runs now.
 #   --tag TAG            Same as the positional TAG.
 #   --no-ap              Don't turn wlan0 into the event Wi-Fi. The app is still
 #                        served on the wired side at http://<hostname>.local/.
@@ -66,6 +67,14 @@
 #   --no-ap              Don't join the event Wi-Fi; use the network the Pi is
 #                        already on (wired). Then set --tv-host to the lap
 #                        counter's wired address or <hostname>.local.
+#
+# Remote updates (AWS Systems Manager, see README "Remote updates"):
+#   --unattended         Run with no one at the keyboard, as root without sudo
+#                        (SSM Run Command / State Manager). Keeps this Pi's
+#                        saved options (event Wi-Fi on/off, name, password,
+#                        country, status screen) instead of the defaults, and
+#                        won't start while a heat is on track.
+#   --force              With --unattended: update even while a heat is on track.
 #   -h, --help           Show this help.
 #
 # Pass options through the pipe with "bash -s --":
@@ -173,6 +182,11 @@ TV=""                 # "" = leave as is (on for a new install), on, off
 DISPLAY_MODE=0        # 1 = set this Pi up as a TV display (--display)
 TV_HOST=""            # display: lap counter to show ("" = AP_ADDRESS)
 IGNORE_LICENSE_UPDATES=0
+UNATTENDED=0          # 1 = no one at the keyboard (SSM); keep saved options
+FORCE=0               # 1 = with --unattended, update even mid-heat
+# Which options were given on the command line (--unattended fills the rest
+# from this Pi's saved options instead of the defaults).
+AP_SET=0; SSID_SET=0; PASS_SET=0; COUNTRY_SET=0; SCREEN_SET=0
 
 readonly LOG_FILE="/var/log/lapcounter-install.log"
 readonly STATE_FILE="/etc/lapcounter-install.conf"
@@ -269,13 +283,15 @@ parse_args() {
     while [[ $# -gt 0 ]]; do
         case $1 in
             -h|--help)     usage; exit 0 ;;
-            --no-ap)       WITH_AP=0 ;;
-            --no-screen)   WITH_SCREEN=0 ;;
+            --no-ap)       WITH_AP=0; AP_SET=1 ;;
+            --no-screen)   WITH_SCREEN=0; SCREEN_SET=1 ;;
+            --unattended)  UNATTENDED=1 ;;
+            --force)       FORCE=1 ;;
             --tag)         TAG=${2:?--tag needs a value}; tag_set=1; shift ;;
             --hostname)    NEW_HOSTNAME=${2:?--hostname needs a value}; shift ;;
-            --ssid)        AP_SSID=${2:?--ssid needs a value}; shift ;;
-            --passphrase)  AP_PASSPHRASE=${2:?--passphrase needs a value}; shift ;;
-            --country)     AP_COUNTRY=${2:?--country needs a value}; shift ;;
+            --ssid)        AP_SSID=${2:?--ssid needs a value}; SSID_SET=1; shift ;;
+            --passphrase)  AP_PASSPHRASE=${2:?--passphrase needs a value}; PASS_SET=1; shift ;;
+            --country)     AP_COUNTRY=${2:?--country needs a value}; COUNTRY_SET=1; shift ;;
             --lcd)         LCD_MODEL=${2:?--lcd needs a model (see --help)}; shift ;;
             --lcd-rotate)  LCD_ROTATE=${2:?--lcd-rotate needs 0, 90, 180 or 270}; shift ;;
             --tv)          TV=on ;;
@@ -295,8 +311,9 @@ parse_args() {
     if [[ $TAG =~ ^[0-9a-f]{7,40}$ ]]; then
         TAG="sha-${TAG:0:7}"
     fi
-    [[ $TAG == latest || $TAG =~ ^sha-[0-9a-f]{7}$ || $TAG =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]] \
-        || die "Image tag '$TAG' isn't latest, sha-<7 hex>, <7+ hex> or vX.Y.Z"
+    [[ $TAG == latest || $TAG == current || $TAG =~ ^sha-[0-9a-f]{7}$ || $TAG =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]] \
+        || die "Image tag '$TAG' isn't latest, current, sha-<7 hex>, <7+ hex> or vX.Y.Z"
+    [[ $FORCE -eq 0 || $UNATTENDED -eq 1 ]] || die "--force only goes with --unattended"
 
     [[ -z $NEW_HOSTNAME || $NEW_HOSTNAME =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$ ]] \
         || die "--hostname must be lowercase letters, digits and dashes (1-63, no dash at either end)"
@@ -329,6 +346,38 @@ load_saved_options() {
         [[ $TV == off ]] || TV=on
     fi
     [[ -n $TV_HOST ]] || TV_HOST=$AP_ADDRESS
+
+    # "current": the build this Pi runs now (latest on a Pi with none yet).
+    if [[ $TAG == current ]]; then
+        local img
+        img=$(state_value "$STATE_FILE" IMAGE)
+        if [[ $img == "${IMAGE_REPO}:"* ]]; then TAG=${img##*:}; else TAG=latest; fi
+    fi
+
+    [[ $UNATTENDED -eq 1 && $DISPLAY_MODE -eq 0 ]] || return 0
+    # No one is here to repeat the options this Pi was set up with, so keep
+    # them instead of falling back to the defaults.
+    local saved
+    if [[ $AP_SET -eq 0 && $(state_value "$STATE_FILE" EVENT_WIFI) == off ]]; then
+        WITH_AP=0
+    fi
+    saved=$(state_value "$STATE_FILE" SSID)
+    [[ $SSID_SET -eq 1 || -z $saved ]] || AP_SSID=$saved
+    saved=$(state_value "$STATE_FILE" COUNTRY)
+    [[ $COUNTRY_SET -eq 1 || ! $saved =~ ^[A-Z]{2}$ ]] || AP_COUNTRY=$saved
+    if [[ $SCREEN_SET -eq 0 ]]; then
+        saved=$(state_value "$STATE_FILE" SCREEN)
+        if [[ $saved == off ]]; then
+            WITH_SCREEN=0
+        elif [[ -z $saved && ! -f /etc/systemd/system/lapcounter-status.service ]]; then
+            WITH_SCREEN=0   # state file from before SCREEN= was saved
+        fi
+    fi
+    # The event Wi-Fi password lives only in NetworkManager's root-only profile.
+    local keyfile=/etc/NetworkManager/system-connections/race-hotspot.nmconnection
+    if [[ $PASS_SET -eq 0 && -r $keyfile ]]; then
+        AP_PASSPHRASE=$(sed -n 's/^psk=//p' "$keyfile" | head -1)
+    fi
 }
 
 # ════════════════════════════════════════════════════════════════════════════
@@ -344,6 +393,9 @@ check_user() {
         die "Run it with sudo as your normal user:  curl -fsSL <url> | sudo bash"
     fi
     TARGET_USER=${SUDO_USER:-}
+    if [[ $UNATTENDED -eq 1 && ( -z $TARGET_USER || $TARGET_USER == root ) ]]; then
+        TARGET_USER=$(unattended_user)
+    fi
     if [[ -z $TARGET_USER || $TARGET_USER == root ]]; then
         die "Run this as your normal (sudo) user with sudo, not as root directly."
     fi
@@ -351,6 +403,26 @@ check_user() {
         die "$TARGET_USER isn't in the sudo group. Use the account you set up when imaging the Pi."
     fi
     ok "Running as $TARGET_USER with sudo"
+}
+
+# --unattended runs as root (SSM), so the login user comes from the last
+# install's state file, else the one normal account in the sudo group.
+unattended_user() {
+    local saved u uid members=() users=()
+    saved=$(state_value "$STATE_FILE" USER)
+    if [[ -n $saved && $saved != root ]] && id "$saved" >/dev/null 2>&1; then
+        echo "$saved"; return
+    fi
+    IFS=, read -r -a members <<<"$(getent group sudo | cut -d: -f4 || true)"
+    for u in "${members[@]}"; do
+        [[ -n $u ]] && uid=$(id -u "$u" 2>/dev/null) || continue
+        [[ $uid -ge 1000 && $uid -lt 60000 ]] && users+=("$u")
+    done
+    if [[ ${#users[@]} -eq 1 ]]; then
+        echo "${users[0]}"; return
+    fi
+    die "--unattended: can't tell which login user this Pi belongs to.
+  Run the installer once by hand (curl ... | sudo bash) so it saves the user."
 }
 
 check_platform() {
@@ -408,6 +480,29 @@ check_network() {
     curl -sS -m 10 -o /dev/null https://ghcr.io/v2/ 2>/dev/null \
         || die "Can't reach ghcr.io. Check the Pi's internet connection."
     ok "Internet over ${route_if:-?}"
+}
+
+# --unattended: don't restart anything while a heat is starting or on track.
+check_race_idle() {
+    [[ $UNATTENDED -eq 1 ]] || return 0
+    if [[ $FORCE -eq 1 ]]; then
+        warn "--force: not checking for a heat on track"
+        return 0
+    fi
+    local race phase title
+    race=$(curl -fsS -m 5 "http://127.0.0.1:${APP_PORT}/api/race/current" 2>/dev/null) || {
+        info "App not answering; nothing to interrupt"
+        return 0
+    }
+    phase=$(jq -r '.phase // empty' <<<"$race" 2>/dev/null || true)
+    case $phase in
+        countdown|running|finishing)
+            title=$(jq -r '.title // "A heat"' <<<"$race" 2>/dev/null || echo "A heat")
+            die "${title} is ${phase}; not updating during a heat.
+  Run it again after the heat ends, or with Force=yes to update anyway."
+            ;;
+    esac
+    ok "No heat on track"
 }
 
 # Fail fast when apt is busy or broken, instead of waiting behind it.
@@ -1641,6 +1736,9 @@ IMAGE=${IMAGE_REF}
 REQUESTED_TAG=${TAG}
 EVENT_WIFI=$([[ $WITH_AP -eq 1 ]] && echo on || echo off)
 SSID=${AP_SSID}
+COUNTRY=${AP_COUNTRY}
+SCREEN=$([[ $WITH_SCREEN -eq 1 ]] && echo on || echo off)
+USER=${TARGET_USER}
 INSTALL_REF=${INSTALL_REF}
 LCD=${lcd_state}
 TV=${TV}
@@ -1894,6 +1992,7 @@ main() {
     printf '\n--- %s  install.sh %s ---\n' "$(date -Is)" "$*" >>"$LOG_FILE"
     check_platform
     check_network
+    check_race_idle
     check_apt
 
     step "Packages"
