@@ -26,8 +26,13 @@ Copyright 2026 Sturgeon Technologies LLC
 
 from __future__ import annotations
 
+import errno
+import fcntl
 import json
 import os
+import select
+import struct
+import threading
 import pathlib
 import shutil
 import socket
@@ -189,6 +194,15 @@ def collect() -> State:
 
 # ── Rendering ───────────────────────────────────────────────────────────────
 
+def wifi_hardware_present() -> bool:
+    """True when the Pi has a Wi-Fi interface (wlan*). A CM wired into a
+    router has none, and then the Wi-Fi section is left off the screens."""
+    try:
+        return any(p.name.startswith("wlan") for p in (SYS / "class/net").iterdir())
+    except OSError:
+        return False
+
+
 def problems(st: State) -> list[str]:
     out = []
     if not st.sdr_present:
@@ -204,7 +218,7 @@ def problems(st: State) -> list[str]:
         out.append("App not answering")
     if not st.portal_active:
         out.append("Web portal (port 80) stopped")
-    if st.wifi_on and not st.wifi_up:
+    if st.wifi_on and not st.wifi_up and wifi_hardware_present():
         out.append("Event Wi-Fi is down")
     return out
 
@@ -243,15 +257,16 @@ def render(st: State, width: int = 40) -> list[str]:
         lines.append("Wired  cable in, no address")
     else:
         lines.append("Wired  OFFLINE (no cable)")
-    if st.wifi_on:
-        ssid = st.ssid or "event Wi-Fi"
-        lines.append(f"Wi-Fi  {ssid}")
-        if st.wifi_up:
-            lines.append(f"       {RACE_NAME}  {st.wifi_clients} joined")
+    if wifi_hardware_present():
+        if st.wifi_on:
+            ssid = st.ssid or "event Wi-Fi"
+            lines.append(f"Wi-Fi  {ssid}")
+            if st.wifi_up:
+                lines.append(f"       {RACE_NAME}  {st.wifi_clients} joined")
+            else:
+                lines.append("       DOWN")
         else:
-            lines.append("       DOWN")
-    else:
-        lines.append("Wi-Fi  event Wi-Fi off")
+            lines.append("Wi-Fi  event Wi-Fi off")
     lines.append("")
     lines.extend(race_lines(st.race))
     lines.append("")
@@ -376,15 +391,16 @@ def draw_screen(st: State, now: float | None = None):
         d.text((38, 74), "OFFLINE", font=big, fill=BAD)
         d.text((38, 96), "cable in, no address" if st.wired_link else "no cable",
                font=small, fill=DIM)
-    if st.wifi_on:
-        _dot(d, 20, 127, OKC if st.wifi_up else BAD)
-        d.text((38, 121), _fit(d, st.ssid or "Event Wi-Fi", _font(15, bold=True), 190),
-               font=_font(15, bold=True), fill=TEXT)
-        sub = f"{RACE_NAME} · {st.wifi_clients} joined" if st.wifi_up else "Wi-Fi DOWN"
-        d.text((38, 142), sub, font=small, fill=DIM if st.wifi_up else BAD)
-    else:
-        _dot(d, 20, 127, DIM)
-        d.text((38, 121), "Event Wi-Fi off", font=_font(15), fill=DIM)
+    if wifi_hardware_present():
+        if st.wifi_on:
+            _dot(d, 20, 127, OKC if st.wifi_up else BAD)
+            d.text((38, 121), _fit(d, st.ssid or "Event Wi-Fi", _font(15, bold=True), 190),
+                   font=_font(15, bold=True), fill=TEXT)
+            sub = f"{RACE_NAME} · {st.wifi_clients} joined" if st.wifi_up else "Wi-Fi DOWN"
+            d.text((38, 142), sub, font=small, fill=DIM if st.wifi_up else BAD)
+        else:
+            _dot(d, 20, 127, DIM)
+            d.text((38, 121), "Event Wi-Fi off", font=_font(15), fill=DIM)
 
     # Race card.
     _card(d, (244, 52, 472, 182), "RACE")
@@ -520,7 +536,7 @@ def status_strip(st: State) -> list[tuple[str, tuple]]:
                   DIM if st.internet else WARN)]
     else:
         parts = [("Wired OFFLINE", BAD)]
-    if st.wifi_on:
+    if st.wifi_on and wifi_hardware_present():
         parts.append((f"{st.ssid or 'Event Wi-Fi'} · {st.wifi_clients} joined" if st.wifi_up
                       else "Event Wi-Fi DOWN", DIM if st.wifi_up else BAD))
     noise = st.decoder.get("noise")
@@ -778,19 +794,785 @@ def draw_for(st: State, fb: Framebuffer, kind: str):
     return draw_screen(st) if kind == "lcd" else draw_hdmi(st, fb.width, fb.height)
 
 
+# ── Touch input (Linux evdev, standard library only) ─────────────────────────
+#
+# Touchscreens are read straight from /dev/input/event*: no X11, Wayland,
+# browser or python3-evdev. A device counts as a touchscreen when it reports
+# ABS_MT_POSITION_X/Y (capacitive multitouch) or ABS_X/Y with BTN_TOUCH
+# (single-touch, e.g. resistive).
+
+INPUT_DIR = pathlib.Path(os.environ.get("STATUS_INPUT_DIR", "/dev/input"))
+TOUCH_MODE = os.environ.get("STATUS_TOUCH", "auto").strip().lower()  # auto | on | off
+TOUCH_DEV = os.environ.get("STATUS_TOUCH_DEV", "")
+TOUCH_RESCAN_S = 5.0
+TOUCH_DEBOUNCE_S = 0.25
+
+EV_SYN, EV_KEY, EV_ABS = 0x00, 0x01, 0x03
+SYN_REPORT, SYN_MT_REPORT = 0, 2
+BTN_TOUCH = 0x14A
+ABS_X, ABS_Y = 0x00, 0x01
+ABS_MT_SLOT, ABS_MT_POSITION_X, ABS_MT_POSITION_Y, ABS_MT_TRACKING_ID = 0x2F, 0x35, 0x36, 0x39
+INPUT_PROP_DIRECT = 0x01
+
+# struct input_event: struct timeval (two longs) + type, code, value.
+EVENT_STRUCT = struct.Struct("@llHHi")
+ABSINFO_STRUCT = struct.Struct("@iiiiii")
+
+
+def _ioc(direction: int, kind: int, nr: int, size: int) -> int:
+    return (direction << 30) | (size << 16) | (kind << 8) | nr
+
+
+def eviocgabs(axis: int) -> int:
+    return _ioc(2, ord("E"), 0x40 + axis, ABSINFO_STRUCT.size)
+
+
+def parse_bitmap(text: str) -> int:
+    """A /sys/class/input/.../capabilities bitmap: hex words, highest first,
+    each one native long wide."""
+    bits = 0
+    width = struct.calcsize("@L") * 8
+    words = text.split()
+    for i, word in enumerate(reversed(words)):
+        try:
+            bits |= int(word, 16) << (i * width)
+        except ValueError:
+            return 0
+    return bits
+
+
+def _has_bit(bits: int, n: int) -> bool:
+    return bool(bits >> n & 1)
+
+
+def classify_input(abs_bits: int, key_bits: int, prop_bits: int | None = None) -> str | None:
+    """"mt" for multitouch, "st" for single-touch, None for anything else.
+    A touchpad reports multitouch axes too, but is a pointer, not a direct
+    touch surface, so it is ignored when its properties say so."""
+    if _has_bit(abs_bits, ABS_MT_POSITION_X) and _has_bit(abs_bits, ABS_MT_POSITION_Y):
+        if (prop_bits is not None and _has_bit(prop_bits, 0x00)
+                and not _has_bit(prop_bits, INPUT_PROP_DIRECT)):
+            return None
+        return "mt"
+    if (_has_bit(abs_bits, ABS_X) and _has_bit(abs_bits, ABS_Y)
+            and _has_bit(key_bits, BTN_TOUCH)):
+        return "st"
+    return None
+
+
+def find_touch_devices(input_dir: pathlib.Path | None = None,
+                       sys_root: pathlib.Path | None = None,
+                       override: str | None = None) -> list[tuple[str, str]]:
+    """Touchscreens as (device path, "mt" | "st"), lowest event number first.
+    STATUS_TOUCH_DEV forces one device."""
+    input_dir = INPUT_DIR if input_dir is None else input_dir
+    sys_root = SYS if sys_root is None else sys_root
+    override = TOUCH_DEV if override is None else override
+    if override:
+        return [(override, "mt")] if os.path.exists(override) else []
+    found = []
+    try:
+        entries = list((sys_root / "class/input").glob("event*"))
+    except OSError:
+        return []
+
+    def number(p: pathlib.Path) -> int:
+        tail = p.name[5:]
+        return int(tail) if tail.isdigit() else 1 << 30
+
+    for entry in sorted(entries, key=number):
+        dev = entry / "device"
+        abs_bits = parse_bitmap(_read(dev / "capabilities/abs"))
+        key_bits = parse_bitmap(_read(dev / "capabilities/key"))
+        props_txt = _read(dev / "properties")
+        props = parse_bitmap(props_txt) if props_txt else None
+        kind = classify_input(abs_bits, key_bits, props)
+        if not kind:
+            continue
+        path = input_dir / entry.name
+        if path.exists():
+            found.append((str(path), kind))
+    return found
+
+
+def scale_axis(value: int, lo: int, hi: int, size: int) -> int:
+    """Raw axis value to a pixel in 0..size-1."""
+    if hi <= lo or size <= 1:
+        return 0
+    v = (value - lo) / (hi - lo)
+    return int(round(min(max(v, 0.0), 1.0) * (size - 1)))
+
+
+class TouchParser:
+    """Turns input_event records into taps. A tap is reported on release, so
+    one touch is one action; releases within TOUCH_DEBOUNCE_S of the last tap
+    are ignored. Multitouch uses the first contact only."""
+
+    def __init__(self, kind: str, width: int, height: int,
+                 x_range: tuple[int, int] = (0, 0), y_range: tuple[int, int] = (0, 0),
+                 debounce: float = TOUCH_DEBOUNCE_S):
+        self.kind = kind
+        self.width, self.height = width, height
+        self.x_range, self.y_range = x_range, y_range
+        self.debounce = debounce
+        self.down = False
+        self.raw_x: int | None = None
+        self.raw_y: int | None = None
+        self.slot = 0
+        self.first_slot: int | None = None
+        self.frame_contact = False  # protocol A: a contact reported this frame
+        self.frame_mt = False
+        self.extra_contact = False  # protocol A: past the first contact of the frame
+        self.proto_a = False  # set once the device sends SYN_MT_REPORT
+        self.last_tap = float("-inf")
+
+    def _point(self) -> tuple[int, int]:
+        x = scale_axis(self.raw_x or 0, *self.x_range, self.width) if self.raw_x is not None else 0
+        y = scale_axis(self.raw_y or 0, *self.y_range, self.height) if self.raw_y is not None else 0
+        return x, y
+
+    def _release(self, now: float) -> tuple[int, int] | None:
+        if not self.down:
+            return None
+        self.down = False
+        if self.raw_x is None or self.raw_y is None:
+            return None
+        if now - self.last_tap < self.debounce:
+            return None
+        self.last_tap = now
+        return self._point()
+
+    def feed(self, etype: int, code: int, value: int, now: float) -> tuple[int, int] | None:
+        tap = None
+        if etype == EV_ABS:
+            if code == ABS_MT_SLOT:
+                self.slot = value
+            elif code == ABS_MT_TRACKING_ID:
+                if self.slot == 0 or self.first_slot is None:
+                    if value == -1:
+                        if self.first_slot in (None, self.slot):
+                            tap = self._release(now)
+                            self.first_slot = None
+                    else:
+                        self.first_slot = self.slot
+                        self.down = True
+            elif code == ABS_MT_POSITION_X:
+                self.frame_contact = True
+                if self.kind == "mt" and not self.extra_contact and self.slot in (0, self.first_slot or 0):
+                    self.raw_x = value
+                    if not self.down and self.first_slot is None:
+                        self.down = True
+            elif code == ABS_MT_POSITION_Y:
+                self.frame_contact = True
+                if self.kind == "mt" and not self.extra_contact and self.slot in (0, self.first_slot or 0):
+                    self.raw_y = value
+                    if not self.down and self.first_slot is None:
+                        self.down = True
+            elif code == ABS_X:
+                self.raw_x = value
+            elif code == ABS_Y:
+                self.raw_y = value
+        elif etype == EV_KEY and code == BTN_TOUCH:
+            if value:
+                self.down = True
+            else:
+                tap = self._release(now)
+        elif etype == EV_SYN:
+            if code == SYN_MT_REPORT:
+                self.frame_mt = True
+                self.proto_a = True
+                if self.frame_contact:
+                    self.extra_contact = True  # later contacts are ignored
+            elif code == SYN_REPORT:
+                # Protocol A has no tracking IDs: a frame with no contact
+                # after contacts means the finger lifted.
+                if self.proto_a and not self.frame_contact:
+                    tap = self._release(now)
+                self.frame_contact = False
+                self.frame_mt = False
+                self.extra_contact = False
+        return tap
+
+    def feed_bytes(self, data: bytes, now: float) -> list[tuple[int, int]]:
+        taps = []
+        size = EVENT_STRUCT.size
+        for off in range(0, len(data) - size + 1, size):
+            _, _, etype, code, value = EVENT_STRUCT.unpack_from(data, off)
+            tap = self.feed(etype, code, value, now)
+            if tap is not None:
+                taps.append(tap)
+        return taps
+
+
+class TouchInput:
+    """Open touchscreens, kept in step with hotplug by periodic rescans."""
+
+    def __init__(self, width: int, height: int):
+        self.width, self.height = width, height
+        self.devices: dict[str, tuple[int, TouchParser]] = {}
+        self.last_scan = float("-inf")
+
+    def scan(self, now: float | None = None) -> None:
+        now = time.monotonic() if now is None else now
+        if now - self.last_scan < TOUCH_RESCAN_S:
+            return
+        self.last_scan = now
+        try:
+            wanted = dict(find_touch_devices())
+        except OSError:
+            wanted = {}
+        for path in list(self.devices):
+            if path not in wanted or not os.path.exists(path):
+                self._drop(path)
+        for path, kind in wanted.items():
+            if path not in self.devices:
+                self._open(path, kind)
+
+    def _open(self, path: str, kind: str) -> None:
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+        except OSError:
+            return
+        xr, yr = (0, 0), (0, 0)
+        axes = (ABS_MT_POSITION_X, ABS_MT_POSITION_Y) if kind == "mt" else (ABS_X, ABS_Y)
+        ranges = []
+        for axis in axes:
+            try:
+                buf = fcntl.ioctl(fd, eviocgabs(axis), bytes(ABSINFO_STRUCT.size))
+                info = ABSINFO_STRUCT.unpack(buf)
+                ranges.append((info[1], info[2]))
+            except OSError:
+                ranges.append((0, 0))
+        xr, yr = ranges
+        if xr[1] <= xr[0]:
+            xr = (0, self.width - 1)
+        if yr[1] <= yr[0]:
+            yr = (0, self.height - 1)
+        # Some single-touch panels also report MT axes; the kind decides.
+        self.devices[path] = (fd, TouchParser(kind, self.width, self.height, xr, yr))
+
+    def _drop(self, path: str) -> None:
+        fd, _ = self.devices.pop(path, (None, None))
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+    def fds(self) -> list[int]:
+        return [fd for fd, _ in self.devices.values()]
+
+    def read_taps(self, ready: list[int] | None = None) -> list[tuple[int, int]]:
+        taps = []
+        now = time.monotonic()
+        for path, (fd, parser) in list(self.devices.items()):
+            if ready is not None and fd not in ready:
+                continue
+            while True:
+                try:
+                    data = os.read(fd, EVENT_STRUCT.size * 64)
+                except BlockingIOError:
+                    break
+                except OSError as e:
+                    if e.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
+                        break
+                    self._drop(path)  # unplugged
+                    break
+                if not data:
+                    self._drop(path)
+                    break
+                taps.extend(parser.feed_bytes(data, now))
+                if len(data) < EVENT_STRUCT.size * 64:
+                    break
+        return taps
+
+    def close(self) -> None:
+        for path in list(self.devices):
+            self._drop(path)
+
+
+def touch_forced() -> bool | None:
+    if TOUCH_MODE in ("off", "0", "no", "false"):
+        return False
+    if TOUCH_MODE in ("on", "1", "yes", "true"):
+        return True
+    return None
+
+
+def touch_screens(kinds: list[str], touch_on: bool) -> list[bool]:
+    """Which screens get the tabbed touch UI. Never decided from the
+    lcd/hdmi label alone: a DSI or HDMI touch panel is labelled "hdmi".
+    With an SPI LCD plus another screen, the touch UI goes on the other
+    screen and the LCD keeps its dashboard."""
+    if not touch_on:
+        return [False] * len(kinds)
+    if "lcd" in kinds and any(k != "lcd" for k in kinds):
+        return [k != "lcd" for k in kinds]
+    return [True] * len(kinds)
+
+
+# ── Touch UI: Status / Passes / RD QR / System ───────────────────────────────
+
+TABS = ("status", "passes", "rdqr", "system")
+TAB_LABELS = {"status": "Status", "passes": "Passes", "rdqr": "RD QR", "system": "System"}
+PASSES_REFRESH_S = 1.0
+CONFIRM_TIMEOUT_S = 10.0
+COMPOSE_DIR = os.environ.get("STATUS_COMPOSE_DIR", "/opt/lapcounter")
+
+SYSTEM_ACTIONS = {
+    "reboot": ("Safe Reboot", "Reboot?", ["systemctl", "reboot"]),
+    "poweroff": ("Safe Shutdown", "Shut down?", ["systemctl", "poweroff"]),
+    "decoder": ("Restart Decoder", "Restart decoder?", ["systemctl", "restart", "openstint.service"]),
+    "app": ("Restart App", "Restart app?", ["docker", "compose", "restart"]),
+}
+
+
+def tab_bar_height(h: int) -> int:
+    return min(max(48, round(h * 0.15)), max(1, h // 3))
+
+
+def tab_rects(w: int, h: int) -> dict[str, tuple[int, int, int, int]]:
+    top = h - tab_bar_height(h)
+    out = {}
+    for i, tab in enumerate(TABS):
+        x0 = round(i * w / len(TABS))
+        x1 = round((i + 1) * w / len(TABS))
+        out[tab] = (x0, top, x1, h)
+    return out
+
+
+def _in(rect, x, y) -> bool:
+    x0, y0, x1, y1 = rect
+    return x0 <= x < x1 and y0 <= y < y1
+
+
+def tab_at(x: int, y: int, w: int, h: int) -> str | None:
+    for tab, rect in tab_rects(w, h).items():
+        if _in(rect, x, y):
+            return tab
+    return None
+
+
+def system_button_rects(w: int, h: int) -> dict[str, tuple[int, int, int, int]]:
+    """Four action buttons in a 2x2 grid above the tab bar."""
+    top_pad = round(h * 0.04)
+    bottom = h - tab_bar_height(h)
+    area_h = bottom - top_pad
+    msg_h = round(area_h * 0.18)
+    grid_top = top_pad + msg_h
+    gap = max(6, round(w * 0.02))
+    bw = (w - 3 * gap) // 2
+    bh = (bottom - gap - grid_top - gap) // 2
+    keys = list(SYSTEM_ACTIONS)
+    out = {}
+    for i, key in enumerate(keys):
+        col, row = i % 2, i // 2
+        x0 = gap + col * (bw + gap)
+        y0 = grid_top + row * (bh + gap)
+        out[key] = (x0, y0, x0 + bw, y0 + bh)
+    return out
+
+
+def confirm_rects(w: int, h: int) -> dict[str, tuple[int, int, int, int]]:
+    bottom = h - tab_bar_height(h)
+    gap = max(8, round(w * 0.04))
+    bw = (w - 3 * gap) // 2
+    bh = max(48, round(bottom * 0.28))
+    y1 = bottom - gap
+    y0 = y1 - bh
+    return {"confirm": (gap, y0, gap + bw, y1),
+            "cancel": (2 * gap + bw, y0, 2 * gap + 2 * bw, y1)}
+
+
+def rdqr_toggle_rect(w: int, h: int) -> tuple[int, int, int, int]:
+    bottom = h - tab_bar_height(h)
+    bh = max(40, round(bottom * 0.14))
+    bw = round(w * 0.42)
+    gap = max(6, round(h * 0.02))
+    return (w - bw - gap, bottom - bh - gap, w - gap, bottom - gap)
+
+
+def other_ipv4() -> str | None:
+    """Any non-loopback IPv4 address, preferring the wired interface."""
+    try:
+        out = subprocess.run(["ip", "-4", "-o", "addr", "show"],
+                             capture_output=True, text=True, timeout=3).stdout
+    except (OSError, subprocess.SubprocessError):
+        return None
+    found = []
+    for line in out.splitlines():
+        parts = line.split()
+        if len(parts) > 2 and "inet" in parts:
+            name = parts[1]
+            addr = parts[parts.index("inet") + 1].split("/")[0]
+            if name != "lo" and not addr.startswith("127."):
+                found.append((name != WIRED_IF, addr))
+    return sorted(found)[0][1] if found else None
+
+
+def rd_url(st: State, fallback=None) -> str | None:
+    """The Race Director web UI: port 80 on the wired address."""
+    ip = st.wired_ip or (fallback or other_ipv4)()
+    return f"http://{ip}/" if ip else None
+
+
+def age_text(received_ms, now_ms: float) -> str:
+    if not isinstance(received_ms, (int, float)):
+        return ""
+    s = max(0, int((now_ms - received_ms) / 1000))
+    if s < 60:
+        return f"{s} s ago"
+    if s < 3600:
+        return f"{s // 60} min ago"
+    return f"{s // 3600} h ago"
+
+
+def pass_rows(live: dict | None, race: dict | None, limit: int = 10) -> list[dict] | None:
+    """Recent passes, newest first, with racer names from the current race's
+    standings. None when the app isn't answering."""
+    if not isinstance(live, dict):
+        return None
+    names = {}
+    for row in (race or {}).get("standings") or []:
+        if isinstance(row, dict) and row.get("transponder") is not None and row.get("racerName"):
+            names[str(row["transponder"])] = str(row["racerName"])
+    passes = [p for p in (live.get("passings") or []) if isinstance(p, dict)]
+    passes.sort(key=lambda p: (p.get("id") if isinstance(p.get("id"), int) else 0))
+    rows = []
+    for p in reversed(passes[-limit:] if limit else passes):
+        tp = str(p.get("transponder", "?"))
+        rows.append({"transponder": tp, "name": names.get(tp, ""),
+                     "received_at_ms": p.get("received_at_ms"),
+                     "rssi": p.get("rssi"), "hits": p.get("hits")})
+    return rows
+
+
+def fetch_passes() -> list[dict] | None:
+    live = get_json("/api/live")
+    if live is None:
+        return None
+    return pass_rows(live, get_json("/api/race/current"))
+
+
+class TouchUI:
+    """Tab state, confirmation guard and background system commands."""
+
+    def __init__(self, clock=time.monotonic, runner=None, spawn=None):
+        self.tab = "status"
+        self.clock = clock
+        self.runner = runner or self._run
+        self.spawn = spawn or self._spawn
+        self.pending: str | None = None
+        self.pending_at = 0.0
+        self.message = ""
+        self.busy = False
+        self.rd_event = False  # RD QR shows the event QR instead of the RD UI
+        self.passes: list[dict] | None = []
+        self.passes_at = float("-inf")
+        self.lock = threading.Lock()
+
+    # commands
+    @staticmethod
+    def _run(cmd: list[str], cwd: str | None):
+        return subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, timeout=60)
+
+    @staticmethod
+    def _spawn(fn) -> None:
+        threading.Thread(target=fn, daemon=True).start()
+
+    def _log(self, msg: str) -> None:
+        print(f"lapcounter-status: {msg}", file=sys.stderr, flush=True)
+
+    def execute(self, action: str) -> None:
+        label, _, cmd = SYSTEM_ACTIONS[action]
+        cwd = COMPOSE_DIR if action == "app" else None
+        self._log(f"touch: {label}: running {' '.join(cmd)}")
+        try:
+            res = self.runner(list(cmd), cwd)
+            rc = getattr(res, "returncode", 0)
+            if rc == 0:
+                msg = f"{label}: done"
+            else:
+                err = (getattr(res, "stderr", "") or "").strip().splitlines()
+                msg = f"{label} failed ({rc})" + (f": {err[-1]}" if err else "")
+        except (OSError, subprocess.SubprocessError) as e:
+            msg = f"{label} failed: {e}"
+        self._log(f"touch: {msg}")
+        with self.lock:
+            self.message = msg
+            self.busy = False
+
+    def start(self, action: str) -> None:
+        with self.lock:
+            self.busy = True
+            self.message = f"{SYSTEM_ACTIONS[action][0]}…"
+        self.spawn(lambda: self.execute(action))
+
+    def expire(self) -> None:
+        if self.pending and self.clock() - self.pending_at >= CONFIRM_TIMEOUT_S:
+            self.pending = None
+
+    def tap(self, x: int, y: int, w: int, h: int, has_event: bool = False) -> None:
+        self.expire()
+        tab = tab_at(x, y, w, h)
+        if tab:
+            self.tab = tab
+            self.pending = None
+            return
+        if self.tab == "system":
+            if self.pending:
+                rects = confirm_rects(w, h)
+                if _in(rects["confirm"], x, y):
+                    action, self.pending = self.pending, None
+                    if not self.busy:
+                        self.start(action)
+                elif _in(rects["cancel"], x, y):
+                    self.pending = None
+                return
+            for action, rect in system_button_rects(w, h).items():
+                if _in(rect, x, y):
+                    self.pending = action
+                    self.pending_at = self.clock()
+                    return
+        elif self.tab == "rdqr" and has_event and _in(rdqr_toggle_rect(w, h), x, y):
+            self.rd_event = not self.rd_event
+
+    def refresh_passes(self, force: bool = False) -> None:
+        now = self.clock()
+        if force or now - self.passes_at >= PASSES_REFRESH_S:
+            self.passes_at = now
+            try:
+                self.passes = fetch_passes()
+            except Exception:  # never take the screen down
+                self.passes = None
+
+    def next_wake(self, interval: float) -> float:
+        wait = interval
+        if self.tab == "passes":
+            wait = min(wait, PASSES_REFRESH_S)
+        if self.pending:
+            wait = min(wait, max(0.05, CONFIRM_TIMEOUT_S - (self.clock() - self.pending_at)))
+        return wait
+
+
+def _draw_tabs(d, w: int, h: int, active: str) -> None:
+    bar = tab_bar_height(h)
+    size = max(12, int(bar * 0.38))
+    for tab, (x0, y0, x1, y1) in tab_rects(w, h).items():
+        on = tab == active
+        d.rectangle((x0, y0, x1 - 1, y1), fill=BRAND if on else CARD)
+        d.line((x0, y0, x1, y0), fill=EDGE, width=max(1, bar // 24))
+        if x0:
+            d.line((x0, y0 + bar // 5, x0, y1 - bar // 5), fill=EDGE, width=1)
+        d.text(((x0 + x1) // 2, (y0 + y1) // 2), TAB_LABELS[tab],
+               font=_font(size, bold=True), fill=TEXT if on else DIM, anchor="mm")
+
+
+def _button(d, rect, label, fill, outline, text_fill=TEXT, size=None) -> None:
+    """A button whose label shrinks to fit, and wraps onto two lines rather
+    than being cut off with an ellipsis."""
+    x0, y0, x1, y1 = rect
+    d.rounded_rectangle(rect, radius=max(6, (y1 - y0) // 8), fill=fill, outline=outline,
+                        width=max(2, (y1 - y0) // 30))
+    size = size or max(12, int((y1 - y0) * 0.32))
+    avail = x1 - x0 - 16
+    cx, cy = (x0 + x1) // 2, (y0 + y1) // 2
+    font = _font(size, bold=True)
+    while size > 11 and d.textlength(label, font=font) > avail:
+        size -= 1
+        font = _font(size, bold=True)
+    if d.textlength(label, font=font) <= avail or " " not in label:
+        d.text((cx, cy), _fit(d, label, font, avail), font=font, fill=text_fill, anchor="mm")
+        return
+    words = label.split(" ")
+    split = min(range(1, len(words)), key=lambda i: abs(
+        d.textlength(" ".join(words[:i]), font=font) - d.textlength(" ".join(words[i:]), font=font)))
+    lines = [" ".join(words[:split]), " ".join(words[split:])]
+    line_h = int(size * 1.2)
+    for i, line in enumerate(lines):
+        d.text((cx, cy + (i - 0.5) * line_h), _fit(d, line, font, avail), font=font,
+               fill=text_fill, anchor="mm")
+
+
+def draw_passes(d, ui: TouchUI, w: int, h: int, now_ms: float) -> None:
+    bottom = h - tab_bar_height(h)
+    k = h / 320
+    title = _font(max(14, int(22 * k)), bold=True)
+    d.text((int(12 * k), int(8 * k)), "Recent passes", font=title, fill=TEXT)
+    top = int(40 * k)
+    rows = ui.passes
+    if rows is None:
+        d.text((w // 2, (top + bottom) // 2), "App not answering", font=_font(max(14, int(24 * k)), bold=True),
+               fill=BAD, anchor="mm")
+        return
+    if not rows:
+        d.text((w // 2, (top + bottom) // 2), "No passes yet. Hold a car over the loop.",
+               font=_font(max(12, int(20 * k))), fill=DIM, anchor="mm")
+        return
+    avail = bottom - top - int(4 * k)
+    n = min(len(rows), 10)
+    row_h = max(1, avail // max(n, 8))
+    n = min(n, max(1, avail // row_h))
+    font = _font(max(10, int(row_h * 0.5)), bold=True)
+    small = _font(max(9, int(row_h * 0.4)), mono=True)
+    for i, r in enumerate(rows[:n]):
+        y0 = top + i * row_h
+        if i % 2 == 0:
+            d.rectangle((int(6 * k), y0, w - int(6 * k), y0 + row_h - 2), fill=CARD)
+        yc = y0 + row_h // 2
+        d.text((int(14 * k), yc), r["transponder"], font=font, fill=INFO, anchor="lm")
+        name = r["name"] or "unknown racer"
+        d.text((int(w * 0.24), yc), _fit(d, name, font, int(w * 0.32)), font=font,
+               fill=TEXT if r["name"] else DIM, anchor="lm")
+        ms = r["received_at_ms"]
+        # Columns from the right: signal, then time + age, then the name.
+        right = w - int(14 * k)
+        sig = ""
+        if isinstance(r["rssi"], (int, float)):
+            sig = f"{r['rssi']:.0f}" if isinstance(r["rssi"], float) else str(r["rssi"])
+        if r["hits"] is not None:
+            hits = f"{r['hits']} hit" + ("" if r["hits"] == 1 else "s")
+            sig = f"{sig} · {hits}" if sig else hits
+        sig_w = int(d.textlength("-100 · 00 hits", font=small))
+        d.text((right, yc), sig, font=small, fill=DIM, anchor="rm")
+        right -= sig_w + int(12 * k)
+        age = age_text(ms, now_ms)
+        clock = time.strftime("%H:%M:%S", time.localtime(ms / 1000)) if isinstance(ms, (int, float)) else ""
+        age_w = int(d.textlength("00 min ago", font=small))
+        d.text((right, yc), age, font=small, fill=DIM, anchor="rm")
+        right -= age_w + int(10 * k)
+        name_x = int(w * 0.24)
+        if clock and w >= 640:
+            clock_w = int(d.textlength("00:00:00", font=small))
+            d.text((right, yc), clock, font=small, fill=DIM, anchor="rm")
+            right -= clock_w + int(10 * k)
+        d.text((name_x, yc), _fit(d, name, font, max(right - name_x, 10)), font=font,
+               fill=TEXT if r["name"] else DIM, anchor="lm")
+
+
+def draw_rdqr(img, d, ui: TouchUI, st: State, w: int, h: int) -> None:
+    bottom = h - tab_bar_height(h)
+    k = h / 320
+    has_event = st.event is not None
+    show_event = has_event and ui.rd_event
+    toggle_space = int(bottom * 0.16) if has_event else 0
+    head = "Scan for the event page" if show_event else "Race Director"
+    d.text((w // 2, int(8 * k)), head, font=_font(max(13, int(20 * k)), bold=True), fill=TEXT, anchor="ma")
+    url = str(st.event.get("eventUrl")) if show_event else rd_url(st)
+    if not url:
+        d.text((w // 2, bottom // 2), "No wired address", font=_font(max(14, int(26 * k)), bold=True),
+               fill=WARN, anchor="mm")
+    else:
+        label_h = int(30 * k)
+        size = max(40, min(int(w * 0.6), bottom - int(40 * k) - label_h - toggle_space))
+        qr = qr_image(size, url)
+        cy = int(36 * k) + size // 2
+        if qr is not None:
+            img.paste(qr, (w // 2 - qr.width // 2, cy - qr.height // 2))
+            below = cy + qr.height // 2
+        else:
+            below = cy
+        font = _font(max(11, int(16 * k)), bold=True, mono=True)
+        d.text((w // 2, below + int(6 * k)), _fit(d, url, font, w - 20), font=font, fill=TEXT, anchor="ma")
+    if has_event:
+        rect = rdqr_toggle_rect(w, h)
+        _button(d, rect, "Race Director QR" if show_event else "Event QR", CARD, INFO, INFO)
+
+
+def draw_system(d, ui: TouchUI, w: int, h: int) -> None:
+    k = h / 320
+    with ui.lock:
+        msg, busy = ui.message, ui.busy
+    if ui.pending:
+        _, question, _ = SYSTEM_ACTIONS[ui.pending]
+        left = max(0, int(CONFIRM_TIMEOUT_S - (ui.clock() - ui.pending_at) + 0.999))
+        d.text((w // 2, int(h * 0.12)), question, font=_font(max(18, int(40 * k)), bold=True),
+               fill=WARN, anchor="mm")
+        d.text((w // 2, int(h * 0.24)), f"Cancels in {left} s", font=_font(max(11, int(16 * k))),
+               fill=DIM, anchor="mm")
+        rects = confirm_rects(w, h)
+        _button(d, rects["confirm"], "Confirm", (120, 30, 30), BAD)
+        _button(d, rects["cancel"], "Cancel", CARD, EDGE)
+        return
+    rects = system_button_rects(w, h)
+    if msg:
+        font = _font(max(11, int(16 * k)), bold=True)
+        d.text((w // 2, max(4, rects["reboot"][1] // 2)), _fit(d, msg, font, w - 16), font=font,
+               fill=WARN if busy or "fail" in msg else OKC, anchor="mm")
+    colours = {"reboot": WARN, "poweroff": BAD, "decoder": INFO, "app": INFO}
+    for action, rect in rects.items():
+        _button(d, rect, SYSTEM_ACTIONS[action][0], CARD, colours[action])
+
+
+def draw_touch(st: State, ui: TouchUI, w: int, h: int, now: float | None = None,
+               now_ms: float | None = None):
+    """The tabbed touch UI at the screen's own size."""
+    from PIL import Image, ImageDraw
+    ui.expire()
+    if ui.tab == "status":
+        dash = draw_screen(st, now=now)
+        img = dash.resize((w, max(1, h - tab_bar_height(h))), Image.LANCZOS)
+        full = Image.new("RGB", (w, h), BG)
+        full.paste(img, (0, 0))
+        img = full
+    else:
+        img = Image.new("RGB", (w, h), BG)
+    d = ImageDraw.Draw(img)
+    if ui.tab == "passes":
+        draw_passes(d, ui, w, h, time.time() * 1000 if now_ms is None else now_ms)
+    elif ui.tab == "rdqr":
+        draw_rdqr(img, d, ui, st, w, h)
+    elif ui.tab == "system":
+        draw_system(d, ui, w, h)
+    _draw_tabs(d, w, h, ui.tab)
+    return img
+
+
 def main() -> int:
     screens = open_screens()
     if screens:
         import signal
         _console_mode(KD_GRAPHICS)
         signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+        forced = touch_forced()
+        ui = TouchUI()
+        touch: TouchInput | None = None
         try:
             while True:
+                touch_on = False
+                if forced is not False:
+                    if touch is None:
+                        touch = TouchInput(1, 1)
+                    touch.scan()
+                    touch_on = bool(forced) or bool(touch.devices)
+                kinds = [kind for _, kind in screens]
+                flags = touch_screens(kinds, touch_on)
+                target = next((fb for (fb, _), f in zip(screens, flags) if f), None)
+                if target is not None and touch is not None:
+                    touch.width, touch.height = target.width, target.height
+                    for _, parser in touch.devices.values():
+                        parser.width, parser.height = target.width, target.height
+                taps = touch.read_taps() if (touch is not None and target is not None) else []
                 st = collect()
-                for fb, kind in screens:
-                    fb.show(draw_for(st, fb, kind))
-                time.sleep(INTERVAL_S)
+                if target is not None:
+                    for x, y in taps:
+                        ui.tap(x, y, target.width, target.height, has_event=st.event is not None)
+                    if ui.tab == "passes":
+                        ui.refresh_passes()
+                for (fb, kind), on in zip(screens, flags):
+                    fb.show(draw_touch(st, ui, fb.width, fb.height) if on else draw_for(st, fb, kind))
+                wait = ui.next_wake(INTERVAL_S) if target is not None else INTERVAL_S
+                fds = touch.fds() if (touch is not None and forced is not False) else []
+                if fds or target is not None:
+                    try:
+                        select.select(fds, [], [], wait)
+                    except (OSError, ValueError):
+                        time.sleep(wait)
+                else:
+                    time.sleep(INTERVAL_S)
         finally:
+            if touch is not None:
+                touch.close()
             _console_mode(KD_TEXT)
     # Text console: no screen blanking, no cursor, start clean.
     sys.stdout.write("\033[9;0]\033[?25l\033[2J")
