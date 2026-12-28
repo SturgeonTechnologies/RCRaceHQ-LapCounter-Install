@@ -55,7 +55,7 @@ curl -fsSL https://raw.githubusercontent.com/SturgeonTechnologies/RCRaceHQ-LapCo
 | `--lcd-rotate DEG` | `270` | LCD rotation: `0`, `90`, `180` or `270`. |
 | `--no-tv` | TV page on | Give TVs on the event Wi-Fi the welcome page like phones. Normally `http://race/tv` (and `http://10.77.0.1/tv`) opens straight away so TV screens and [display Pis](#tv-displays) just work. Kept on re-runs; `--tv` turns it back on. |
 | `--rd-station` | off | Make this lap counter an all-in-one [Race Director station](#race-director-station): web app on the main HDMI monitor, Stream Deck on the touchscreen. Kept on re-runs; `--no-rd-station` turns it off. |
-| `--rd-touch-output NAME` | auto | With `--rd-station`: the output the touchscreen is on (`DSI-1`, `HDMI-A-1`, `HDMI-A-2`). Auto = `DSI-1` if a DSI panel is connected, else `HDMI-A-2`. |
+| `--rd-touch-output NAME` | auto | With `--rd-station`: the output the touchscreen is on (`DSI-1`, `HDMI-A-1`, `HDMI-A-2`). Auto = `DSI-1` if a DSI panel is connected, else the smaller of the two HDMI screens (`HDMI-A-2` if that can't be told). |
 | `--display` | — | Set up **this** Pi as a [TV display](#tv-displays) instead of a lap counter. |
 | `--tv-host HOST` | `10.77.0.1` | With `--display`: the lap counter to show. The default is the lap counter's address on its own event Wi-Fi. |
 | `--ignore-license-updates` | off | On a lap counter with a [standalone license](#standalone-license), install a build released after the license's updates ended. Normally the installer keeps the build you have instead. |
@@ -207,8 +207,10 @@ curl -fsSL https://raw.githubusercontent.com/SturgeonTechnologies/RCRaceHQ-LapCo
 - **Screens:** one DSI touchscreen plus HDMI, or two HDMI screens (a BigTreeTech
   HDMI5/HDMI7 on one micro-HDMI port, the race monitor on the other). By
   default the touchscreen is `DSI-1` when a DSI panel is connected and else
-  `HDMI-A-2`, and the main monitor is the other HDMI. Plugged the other way
-  round? Add `--rd-touch-output HDMI-A-1`.
+  the smaller of the two HDMI screens (for example an 800x480 HDMI touchscreen
+  next to a larger monitor), falling back to `HDMI-A-2` when the sizes can't be
+  compared. The main monitor is the other HDMI. To choose yourself, add
+  `--rd-touch-output HDMI-A-1` (or `HDMI-A-2`).
 - **Plain installs stay lean:** without `--rd-station` no browser, compositor
   or pygame is installed, and the status screen stays on the console (tty1).
   `--no-rd-station` removes the station's services and files again (packages
