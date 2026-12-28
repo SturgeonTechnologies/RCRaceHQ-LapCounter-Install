@@ -187,7 +187,9 @@ curl -fsSL https://raw.githubusercontent.com/SturgeonTechnologies/RCRaceHQ-LapCo
 - **Main monitor:** [labwc](https://labwc.github.io/) (a small Wayland
   compositor) runs one full-screen Chromium on `http://localhost/`: the full web
   app, with keyboard and mouse. `lapcounter-rd.service` runs it, restarts the
-  page if the app restarts, and never blanks the screen.
+  page if the app restarts, and never blanks the screen. Chromium never asks to
+  save passwords and shows no autofill popups (managed policy
+  `/etc/chromium/policies/managed/lapcounter-rd.json`).
 - **Touchscreen:** the status screen's touch UI, as one full-screen window that
   labwc puts on the touchscreen's output (native Python, no second browser).
   It gets a **Race** tab next to **Status**, **Passes**, **RD QR** and
@@ -202,6 +204,10 @@ curl -fsSL https://raw.githubusercontent.com/SturgeonTechnologies/RCRaceHQ-LapCo
 - **Taps stay on the touchscreen:** the touchscreen's input device is mapped to
   its output in labwc's config (`~/.config/labwc/rc.xml`, rewritten on each
   start), so touching it never moves the mouse cursor on the main monitor.
+- **Mouse stays on the main monitor:** at session start the launcher moves the
+  touchscreen's output far away from the main monitor with `wlr-randr`, so the
+  two screens share no edge and the mouse pointer can't cross onto the
+  touchscreen. Taps still land on the touchscreen.
 - **Priority:** the compositor and Chromium run with `Nice=10` / `CPUWeight=20`;
   `openstint.service` gets `Nice=-5` / `CPUWeight=200`, so decoding comes first.
 - **Screens:** one DSI touchscreen plus HDMI, or two HDMI screens (a BigTreeTech

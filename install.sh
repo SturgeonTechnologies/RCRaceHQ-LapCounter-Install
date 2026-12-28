@@ -1805,6 +1805,9 @@ readonly RD_DROPIN_DIR=/etc/systemd/system/openstint.service.d
 readonly RD_URL="http://localhost/"
 
 remove_rd_station() {
+    # Chromium policies are only for the station; drop them even if the unit is gone.
+    rm -f /etc/chromium/policies/managed/lapcounter-rd.json \
+          /etc/chromium-browser/policies/managed/lapcounter-rd.json
     [[ -f $RD_UNIT ]] || return 0
     systemctl disable --now --quiet lapcounter-rd.service || true
     rm -f "$RD_UNIT" "$RD_LAUNCHER" "$RD_CONFIG" "$RD_CONF" "$RD_PAM" "$RD_DROPIN_DIR/10-rd-priority.conf"
@@ -1826,13 +1829,30 @@ setup_rd_station() {
     fi
 
     apt_update
-    apt_install labwc fonts-dejavu-core
+    # wlr-randr moves the touchscreen away from the main monitor (see the launcher).
+    apt_install labwc wlr-randr fonts-dejavu-core
     if apt-cache show chromium >/dev/null 2>&1 && ! is_installed chromium-browser; then
         apt_install chromium
     else
         apt_install chromium-browser
     fi
     usermod -aG video,render,input,audio "$TARGET_USER"
+
+    # No "Save password?" bubble and no address/card autofill popups. A managed
+    # policy overrides whatever the existing profile already saved. Debian and
+    # Raspberry Pi OS read /etc/chromium; older chromium-browser builds read
+    # /etc/chromium-browser; Ubuntu's chromium snap bind-mounts /etc/chromium.
+    local policy
+    for policy in /etc/chromium/policies/managed/lapcounter-rd.json \
+                  /etc/chromium-browser/policies/managed/lapcounter-rd.json; do
+        write_file "$policy" 0644 <<'EOF' || true
+{
+  "PasswordManagerEnabled": false,
+  "AutofillAddressEnabled": false,
+  "AutofillCreditCardEnabled": false
+  }
+EOF
+    done
 
     local changed=0
 
@@ -1924,7 +1944,12 @@ tmp=$(mktemp)
     # so ToggleFullscreen here would turn full screen back OFF and leave a title bar.
     echo '    <windowRule title="lapcounter-deck" serverDecoration="no">'
     echo "      <action name=\"MoveToOutput\" output=\"$touch_out\"/>"
+    # Belt and braces for the title bar ("python"): drop decorations even if the
+    # window is not full screen. Ignored by labwc versions without this action.
+    echo '      <action name="SetDecorations" decorations="none"/>'
     echo '    </windowRule>'
+    # Any other window on this kiosk station gets no title bar either.
+    echo '    <windowRule identifier="*" serverDecoration="no"/>'
     # Chromium --kiosk maps full screen, possibly at the touchscreen's size.
     # Leave full screen, move it to the main monitor, then make it full screen
     # again there, so it fills that monitor (labwc centres a full-screen window
@@ -1940,6 +1965,11 @@ tmp=$(mktemp)
 } >"$tmp"
 install -D -o "$user" -g "$user" -m 0644 "$tmp" "$home/.config/labwc/rc.xml"
 rm -f "$tmp"
+# The launcher reads these to place the outputs (see lapcounter-rd-launcher).
+tmp=$(mktemp)
+printf 'MAIN_OUTPUT=%s\nTOUCH_OUTPUT=%s\n' "$main_out" "$touch_out" >"$tmp"
+install -D -o "$user" -g "$user" -m 0644 "$tmp" "$home/.config/labwc/outputs.env"
+rm -f "$tmp"
 echo "lapcounter-rd-config: touchscreen output $touch_out, main monitor $main_out" >&2
 EOF
 
@@ -1953,6 +1983,19 @@ EOF
 export PATH="/snap/bin:$PATH"
 url=$1
 browser=$(command -v chromium || command -v chromium-browser)
+# Keep the mouse pointer on the main monitor. Side by side, the two outputs
+# share an edge and the pointer crosses onto the touchscreen. Placed far away,
+# the touchscreen shares no edge with the main monitor, so the pointer stays
+# there, while touches still go straight to the touchscreen (mapToOutput).
+# Runs here, not in labwc's autostart, because labwc -s always runs this script.
+if [[ -r ${HOME}/.config/labwc/outputs.env ]] && command -v wlr-randr >/dev/null 2>&1; then
+    MAIN_OUTPUT="" TOUCH_OUTPUT=""
+    . "${HOME}/.config/labwc/outputs.env"
+    if [[ -n $MAIN_OUTPUT && -n $TOUCH_OUTPUT && $MAIN_OUTPUT != "$TOUCH_OUTPUT" ]]; then
+        wlr-randr --output "$MAIN_OUTPUT" --pos 0,0 \
+                  --output "$TOUCH_OUTPUT" --pos 10000,10000 >/dev/null 2>&1 || true
+    fi
+fi
 up() { curl -fs -m 4 -o /dev/null "$url"; }
 until up; do sleep 3; done
 "$browser" --kiosk --noerrdialogs --disable-infobars \

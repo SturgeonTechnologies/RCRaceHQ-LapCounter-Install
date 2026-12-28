@@ -1878,7 +1878,7 @@ class WindowScreen:
         self.pg = pygame
         pygame.display.init()
         pygame.display.set_caption(WINDOW_TITLE)
-        self.surface = pygame.display.set_mode((800, 480), pygame.FULLSCREEN | pygame.RESIZABLE)
+        self.surface = pygame.display.set_mode((800, 480), pygame.FULLSCREEN | pygame.NOFRAME | pygame.RESIZABLE)
         pygame.mouse.set_visible(False)
         self.last = b""
 

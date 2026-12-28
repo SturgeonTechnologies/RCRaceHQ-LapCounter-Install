@@ -218,3 +218,107 @@ def test_disk_cleanup_is_safe():
     assert "docker ps -aq" in prune            # running and stopped containers
     assert "docker image prune -af" not in SRC  # never all unused images
     assert "return 0" in prune
+
+
+# ── Polish: no password prompt, mouse stays on the main monitor, no title bar ──
+
+import json
+
+
+def test_chromium_policy_disables_password_and_autofill_prompts():
+    body = function_body("setup_rd_station")
+    for path in ("/etc/chromium/policies/managed/lapcounter-rd.json",
+                 "/etc/chromium-browser/policies/managed/lapcounter-rd.json"):
+        assert path in body
+    m = re.search(r"for policy in /etc/chromium/policies/managed/lapcounter-rd\.json.*?<<'EOF' \|\| true\n(.*?)^EOF\n",
+                  body, re.S | re.M)
+    assert m
+    policy = json.loads(m.group(1))
+    assert policy == {
+        "PasswordManagerEnabled": False,
+        "AutofillAddressEnabled": False,
+        "AutofillCreditCardEnabled": False,
+    }
+    # Only installed with --rd-station.
+    assert body.index("RD_STATION != on") < body.index("lapcounter-rd.json")
+
+
+def test_remove_rd_station_removes_chromium_policy():
+    body = function_body("remove_rd_station")
+    assert "/etc/chromium/policies/managed/lapcounter-rd.json" in body
+    assert "/etc/chromium-browser/policies/managed/lapcounter-rd.json" in body
+
+
+def test_wlr_randr_only_with_rd_station():
+    assert "wlr-randr" in function_body("setup_rd_station")
+    assert "apt_install labwc wlr-randr" in function_body("setup_rd_station")
+    for fn in ("install_base_packages", "setup_app", "setup_status_screen", "main"):
+        assert "wlr-randr" not in function_body(fn), fn
+
+
+def test_config_records_outputs_for_launcher(tmp_path):
+    run_rd_config(tmp_path, {
+        "HDMI-A-1": ("connected", "800x480"),
+        "HDMI-A-2": ("connected", "2560x1080"),
+    })
+    env = (tmp_path / "home/.config/labwc/outputs.env").read_text()
+    assert env == "MAIN_OUTPUT=HDMI-A-2\nTOUCH_OUTPUT=HDMI-A-1\n"
+
+
+def run_launcher(tmp_path, outputs_env=None, with_wlr_randr=True, wlr_exit=0):
+    home = tmp_path / "home"
+    (home / ".config/labwc").mkdir(parents=True, exist_ok=True)
+    if outputs_env is not None:
+        (home / ".config/labwc/outputs.env").write_text(outputs_env)
+    fake = tmp_path / "fakebin"
+    fake.mkdir(exist_ok=True)
+    log = tmp_path / "wlr.log"
+    if with_wlr_randr:
+        (fake / "wlr-randr").write_text(f"#!/bin/sh\necho \"$@\" >> '{log}'\nexit {wlr_exit}\n")
+        (fake / "wlr-randr").chmod(0o755)
+    (fake / "curl").write_text("#!/bin/sh\nexit 0\n")
+    (fake / "curl").chmod(0o755)
+    (fake / "chromium").write_text("#!/bin/sh\nexit 0\n")
+    (fake / "chromium").chmod(0o755)
+    launcher = tmp_path / "launcher"
+    launcher.write_text(heredoc("RD_LAUNCHER"))
+    # Hide any real wlr-randr on the test machine.
+    path = f"{fake}:/usr/bin:/bin"
+    env = dict(os.environ, HOME=str(home), PATH=path)
+    res = subprocess.run(["bash", str(launcher), "http://localhost/"], env=env,
+                         capture_output=True, text=True, timeout=30)
+    calls = log.read_text().splitlines() if log.exists() else []
+    return res, calls
+
+
+def test_launcher_moves_touchscreen_away_from_main_monitor(tmp_path):
+    res, calls = run_launcher(tmp_path, "MAIN_OUTPUT=HDMI-A-2\nTOUCH_OUTPUT=HDMI-A-1\n")
+    assert calls == ["--output HDMI-A-2 --pos 0,0 --output HDMI-A-1 --pos 10000,10000"]
+
+
+def test_launcher_survives_missing_or_failing_wlr_randr(tmp_path):
+    res, calls = run_launcher(tmp_path / "none", "MAIN_OUTPUT=HDMI-A-2\nTOUCH_OUTPUT=HDMI-A-1\n",
+                              with_wlr_randr=False)
+    assert calls == []
+    assert "wlr-randr" not in res.stderr
+    # One output missing: wlr-randr fails, the launcher carries on to Chromium.
+    res, calls = run_launcher(tmp_path / "fail", "MAIN_OUTPUT=HDMI-A-2\nTOUCH_OUTPUT=HDMI-A-1\n",
+                              wlr_exit=1)
+    assert len(calls) == 1
+    # No outputs file at all: nothing is moved.
+    res, calls = run_launcher(tmp_path / "nofile")
+    assert calls == []
+
+
+def test_deck_window_has_no_title_bar(tmp_path):
+    _, xml = run_rd_config(tmp_path, {
+        "HDMI-A-1": ("connected", "800x480"),
+        "HDMI-A-2": ("connected", "2560x1080"),
+    })
+    deck = window_rule(xml, 'title="lapcounter-deck"')
+    assert 'serverDecoration="no"' in deck
+    assert 'SetDecorations" decorations="none"' in deck
+    assert "ToggleFullscreen" not in deck
+    assert '<windowRule identifier="*" serverDecoration="no"/>' in xml
+    status = (INSTALL.parent / "files/lapcounter-status").read_text()
+    assert "pygame.FULLSCREEN | pygame.NOFRAME" in status
