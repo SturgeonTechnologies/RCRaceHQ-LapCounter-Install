@@ -39,6 +39,7 @@ import socket
 import subprocess
 import sys
 import time
+import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
 
@@ -1114,7 +1115,16 @@ def touch_screens(kinds: list[str], touch_on: bool) -> list[bool]:
 # ── Touch UI: Status / Passes / RD QR / System ───────────────────────────────
 
 TABS = ("status", "passes", "rdqr", "system")
-TAB_LABELS = {"status": "Status", "passes": "Passes", "rdqr": "RD QR", "system": "System"}
+TAB_LABELS = {"status": "Status", "race": "Race", "passes": "Passes", "rdqr": "RD QR",
+              "system": "System"}
+# --rd-station sets STATUS_DECK=on: a Race tab (Stream Deck shortcuts) comes second.
+DECK_ON = os.environ.get("STATUS_DECK", "off").strip().lower() in ("on", "1", "yes", "true")
+DECK_TOKEN_FILE = os.environ.get("STATUS_DECK_TOKEN_FILE", "/var/lib/lapcounter/deck.token")
+DECK_REFRESH_S = 1.0
+
+
+def tabs() -> tuple[str, ...]:
+    return (TABS[0], "race") + TABS[1:] if DECK_ON else TABS
 PASSES_REFRESH_S = 1.0
 CONFIRM_TIMEOUT_S = 10.0
 COMPOSE_DIR = os.environ.get("STATUS_COMPOSE_DIR", "/opt/lapcounter")
@@ -1134,9 +1144,10 @@ def tab_bar_height(h: int) -> int:
 def tab_rects(w: int, h: int) -> dict[str, tuple[int, int, int, int]]:
     top = h - tab_bar_height(h)
     out = {}
-    for i, tab in enumerate(TABS):
-        x0 = round(i * w / len(TABS))
-        x1 = round((i + 1) * w / len(TABS))
+    order = tabs()
+    for i, tab in enumerate(order):
+        x0 = round(i * w / len(order))
+        x1 = round((i + 1) * w / len(order))
         out[tab] = (x0, top, x1, h)
     return out
 
@@ -1254,6 +1265,89 @@ def fetch_passes() -> list[dict] | None:
     return pass_rows(live, get_json("/api/race/current"))
 
 
+# ── Race tab: Stream Deck shortcuts (local-only deck API of the app) ────────
+#
+# The app's /api/deck/* endpoints accept loopback requests carrying the
+# X-Local-Deck-Token header. The token file is root-only, so this service
+# (which runs as root) is the one that can read it.
+
+DECK_TILES = {  # key: (label, deck action, outline colour name)
+    "start": ("Start countdown", "start", "ok"),
+    "stop": ("Stop / Abort", "stop", "bad"),
+    "call": ("Call heat", "call", "info"),
+    "clips": ("Club clips", None, "info"),
+    "mute": ("Audio / Mute", "mute", "warn"),
+    "next": ("Next heat", "next", "info"),
+}
+DECK_KEYS = tuple(DECK_TILES)
+
+
+def deck_token() -> str | None:
+    try:
+        return pathlib.Path(DECK_TOKEN_FILE).read_text().strip() or None
+    except OSError:
+        return None
+
+
+def deck_call(method: str, path: str, body: dict | None = None):
+    """(status code, parsed JSON object or None). Status 0 = no token or app unreachable."""
+    token = deck_token()
+    if not token:
+        return 0, None
+    data = json.dumps(body).encode() if body is not None else None
+    req = urllib.request.Request(f"http://127.0.0.1:{APP_PORT}{path}", data=data, method=method,
+                                 headers={"X-Local-Deck-Token": token,
+                                          "Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=3) as r:
+            code, raw = r.status, r.read()
+    except urllib.error.HTTPError as e:
+        code, raw = e.code, e.read()
+    except (OSError, ValueError):
+        return 0, None
+    try:
+        parsed = json.loads(raw or b"null")
+    except ValueError:
+        parsed = None
+    return code, parsed if isinstance(parsed, dict) else None
+
+
+def deck_clips(state: dict | None) -> list[tuple[str, str]]:
+    """(slot, label) for the club clips, at most five."""
+    out = []
+    for c in (state or {}).get("clips") or []:
+        if isinstance(c, dict) and c.get("slot"):
+            out.append((str(c["slot"]), str(c.get("label") or c["slot"])))
+    return out[:5]
+
+
+def deck_summary(state: dict | None) -> str:
+    if not state:
+        return ""
+    heat = state.get("heat")
+    name = heat.get("name") if isinstance(heat, dict) else heat
+    phase = state.get("phase") or state.get("status") or ""
+    parts = [str(name) if name else "", PHASES.get(str(phase), str(phase).upper()) if phase else ""]
+    return " · ".join(p for p in parts if p)
+
+
+def deck_grid(w: int, h: int, n: int) -> list[tuple[int, int, int, int]]:
+    """n big tiles (3 columns) between a message strip and the tab bar."""
+    bottom = h - tab_bar_height(h)
+    top = round(h * 0.10)
+    gap = max(6, round(w * 0.015))
+    cols = 3
+    rows = (n + cols - 1) // cols
+    bw = (w - (cols + 1) * gap) // cols
+    bh = (bottom - top - (rows + 1) * gap) // rows
+    out = []
+    for i in range(n):
+        x0 = gap + (i % cols) * (bw + gap)
+        y0 = top + gap + (i // cols) * (bh + gap)
+        out.append((x0, y0, x0 + bw, y0 + bh))
+    return out
+
+
 class TouchUI:
     """Tab state, confirmation guard and background system commands."""
 
@@ -1269,6 +1363,11 @@ class TouchUI:
         self.rd_event = False  # RD QR shows the event QR instead of the RD UI
         self.passes: list[dict] | None = []
         self.passes_at = float("-inf")
+        self.deck: dict | None = None      # last /api/deck/state
+        self.deck_ok = False               # state fetched with the token
+        self.deck_at = float("-inf")
+        self.deck_msg = ""
+        self.deck_clips_view = False       # showing the clip list
         self.lock = threading.Lock()
 
     # commands
@@ -1308,6 +1407,71 @@ class TouchUI:
             self.message = f"{SYSTEM_ACTIONS[action][0]}…"
         self.spawn(lambda: self.execute(action))
 
+    def deck_act(self, label: str, action: str, slot: str | None = None) -> None:
+        def run():
+            body = {"action": action}
+            if slot:
+                body["slot"] = slot
+            code, data = deck_call("POST", "/api/deck/action", body)
+            if code == 0:
+                msg = f"{label}: app not answering"
+            elif 200 <= code < 300:
+                msg = f"{label}: done"
+            else:
+                why = str((data or {}).get("error") or (data or {}).get("message") or "")
+                msg = f"{label} refused ({code})" + (f": {why}" if why else "")
+            self._log(f"deck: {msg}")
+            with self.lock:
+                self.deck_msg = msg
+            self.refresh_deck(force=True)
+        with self.lock:
+            self.deck_msg = f"{label}…"
+        self.spawn(run)
+
+    def refresh_deck(self, force: bool = False) -> None:
+        now = self.clock()
+        if not force and now - self.deck_at < DECK_REFRESH_S:
+            return
+        self.deck_at = now
+        try:
+            code, data = deck_call("GET", "/api/deck/state")
+        except Exception:  # never take the screen down
+            code, data = 0, None
+        self.deck_ok = 200 <= code < 300 and data is not None
+        self.deck = data if self.deck_ok else None
+
+    def tap_race(self, x: int, y: int, w: int, h: int) -> None:
+        if self.pending == "stop":
+            rects = confirm_rects(w, h)
+            if _in(rects["confirm"], x, y):
+                self.pending = None
+                self.deck_act("Stop / Abort", "stop")
+            elif _in(rects["cancel"], x, y):
+                self.pending = None
+            return
+        if not self.deck_ok:
+            return
+        if self.deck_clips_view:
+            clips = deck_clips(self.deck)
+            for i, rect in enumerate(deck_grid(w, h, 6)):
+                if _in(rect, x, y):
+                    if i == 5:
+                        self.deck_clips_view = False
+                    elif i < len(clips):
+                        self.deck_act(clips[i][1], "clip", clips[i][0])
+                    return
+            return
+        for key, rect in zip(DECK_KEYS, deck_grid(w, h, len(DECK_KEYS))):
+            if _in(rect, x, y):
+                label, action, _ = DECK_TILES[key]
+                if key == "stop":
+                    self.pending, self.pending_at = "stop", self.clock()
+                elif key == "clips":
+                    self.deck_clips_view = True
+                else:
+                    self.deck_act(label, action)
+                return
+
     def expire(self) -> None:
         if self.pending and self.clock() - self.pending_at >= CONFIRM_TIMEOUT_S:
             self.pending = None
@@ -1318,6 +1482,10 @@ class TouchUI:
         if tab:
             self.tab = tab
             self.pending = None
+            self.deck_clips_view = False
+            return
+        if self.tab == "race":
+            self.tap_race(x, y, w, h)
             return
         if self.tab == "system":
             if self.pending:
@@ -1350,6 +1518,8 @@ class TouchUI:
         wait = interval
         if self.tab == "passes":
             wait = min(wait, PASSES_REFRESH_S)
+        if self.tab == "race":
+            wait = min(wait, DECK_REFRESH_S)
         if self.pending:
             wait = min(wait, max(0.05, CONFIRM_TIMEOUT_S - (self.clock() - self.pending_at)))
         return wait
@@ -1504,6 +1674,55 @@ def draw_system(d, ui: TouchUI, w: int, h: int) -> None:
         _button(d, rect, SYSTEM_ACTIONS[action][0], CARD, colours[action])
 
 
+def draw_race(d, ui: TouchUI, w: int, h: int) -> None:
+    k = h / 320
+    bottom = h - tab_bar_height(h)
+    colours = {"ok": OKC, "bad": BAD, "warn": WARN, "info": INFO}
+    with ui.lock:
+        msg = ui.deck_msg
+    if ui.pending == "stop":
+        d.text((w // 2, int(h * 0.30)), "Stop / abort the heat?",
+               font=_font(max(18, int(40 * k)), bold=True), fill=WARN, anchor="mm")
+        rects = confirm_rects(w, h)
+        _button(d, rects["confirm"], "Confirm", (120, 30, 30), BAD)
+        _button(d, rects["cancel"], "Cancel", CARD, EDGE)
+        return
+    if not ui.deck_ok:
+        why = "Race controls unavailable" if deck_token() else "No deck token on this Pi"
+        d.text((w // 2, bottom // 2 - int(14 * k)), why, font=_font(max(14, int(24 * k)), bold=True),
+               fill=WARN, anchor="mm")
+        d.text((w // 2, bottom // 2 + int(18 * k)), "Use the web page on the main screen",
+               font=_font(max(11, int(16 * k))), fill=DIM, anchor="mm")
+        return
+    head = msg or deck_summary(ui.deck)
+    if head:
+        font = _font(max(11, int(16 * k)), bold=True)
+        bad = "refused" in head or "not answering" in head
+        d.text((w // 2, round(h * 0.05)), _fit(d, head, font, w - 16), font=font,
+               fill=WARN if bad else TEXT, anchor="mm")
+    state = ui.deck or {}
+    if ui.deck_clips_view:
+        clips = deck_clips(state)
+        rects = deck_grid(w, h, 6)
+        for i in range(5):
+            if i < len(clips):
+                _button(d, rects[i], clips[i][1], CARD, INFO)
+            else:
+                _button(d, rects[i], "-", BG, EDGE, DIM)
+        _button(d, rects[5], "Back", CARD, EDGE)
+        return
+    muted = bool(state.get("muted") or state.get("audio_muted"))
+    has_next = state.get("has_next", state.get("next_heat", True))
+    for key, rect in zip(DECK_KEYS, deck_grid(w, h, len(DECK_KEYS))):
+        label, _, col = DECK_TILES[key]
+        if key == "mute":
+            label = "Audio muted - tap to unmute" if muted else label
+            col = "bad" if muted else col
+        dim = key == "next" and not has_next
+        _button(d, rect, label, BG if dim else CARD, EDGE if dim else colours[col],
+                DIM if dim else TEXT)
+
+
 def draw_touch(st: State, ui: TouchUI, w: int, h: int, now: float | None = None,
                now_ms: float | None = None):
     """The tabbed touch UI at the screen's own size."""
@@ -1520,6 +1739,8 @@ def draw_touch(st: State, ui: TouchUI, w: int, h: int, now: float | None = None,
     d = ImageDraw.Draw(img)
     if ui.tab == "passes":
         draw_passes(d, ui, w, h, time.time() * 1000 if now_ms is None else now_ms)
+    elif ui.tab == "race":
+        draw_race(d, ui, w, h)
     elif ui.tab == "rdqr":
         draw_rdqr(img, d, ui, st, w, h)
     elif ui.tab == "system":
@@ -1528,7 +1749,101 @@ def draw_touch(st: State, ui: TouchUI, w: int, h: int, now: float | None = None,
     return img
 
 
+# ── Window backend (--rd-station) ───────────────────────────────────────────
+#
+# With a Wayland compositor (labwc) on the Pi's display outputs there is no
+# framebuffer to draw on, so the touch UI is one full-screen window that the
+# compositor puts on the touchscreen's output (windowRule on the title).
+# pygame/SDL only paints our Pillow image and reports taps; the compositor maps
+# the touchscreen's input device to that output, so taps never move the
+# mouse cursor on the race monitor.
+
+WINDOW_TITLE = "lapcounter-deck"
+
+
+class WindowScreen:
+    def __init__(self):
+        os.environ.setdefault("SDL_VIDEODRIVER", "wayland")
+        os.environ.setdefault("SDL_MOUSE_TOUCH_EVENTS", "0")
+        import pygame
+        self.pg = pygame
+        pygame.display.init()
+        pygame.display.set_caption(WINDOW_TITLE)
+        self.surface = pygame.display.set_mode((800, 480), pygame.FULLSCREEN | pygame.RESIZABLE)
+        pygame.mouse.set_visible(False)
+        self.last = b""
+
+    @property
+    def width(self) -> int:
+        return self.pg.display.get_surface().get_width()
+
+    @property
+    def height(self) -> int:
+        return self.pg.display.get_surface().get_height()
+
+    def show(self, img) -> None:
+        if img.size != (self.width, self.height):
+            from PIL import Image
+            img = img.resize((self.width, self.height), Image.LANCZOS)
+        raw = img.convert("RGB").tobytes()
+        if raw == self.last:
+            return
+        self.last = raw
+        surf = self.pg.image.frombuffer(raw, img.size, "RGB")
+        self.pg.display.get_surface().blit(surf, (0, 0))
+        self.pg.display.flip()
+
+    def taps(self, timeout: float) -> list[tuple[int, int]]:
+        """Wait up to timeout seconds; return finger/mouse presses as pixels."""
+        pg = self.pg
+        events = [pg.event.wait(int(timeout * 1000))] + pg.event.get()
+        out = []
+        for e in events:
+            if e.type == pg.QUIT:
+                raise SystemExit(0)
+            if e.type == pg.FINGERDOWN:
+                out.append((int(e.x * self.width), int(e.y * self.height)))
+            elif e.type == pg.MOUSEBUTTONDOWN and not getattr(e, "touch", False):
+                out.append(tuple(e.pos))
+        return out
+
+
+def run_window() -> int:
+    import signal
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+    screen = WindowScreen()
+    ui = TouchUI()
+    taps: list[tuple[int, int]] = []
+    while True:
+        st = collect()
+        w, h = screen.width, screen.height
+        for x, y in taps:
+            ui.tap(x, y, w, h, has_event=st.event is not None)
+        if ui.tab == "passes":
+            ui.refresh_passes()
+        elif ui.tab == "race":
+            ui.refresh_deck()
+        screen.show(draw_touch(st, ui, w, h))
+        taps = screen.taps(ui.next_wake(INTERVAL_S))
+
+
+def touch_device_names() -> list[str]:
+    """Kernel names of the touchscreens, e.g. "BTT HDMI5 touch": what the
+    compositor config needs to pin a touchscreen to one output."""
+    names = []
+    for path, _ in find_touch_devices():
+        name = _read(SYS / "class/input" / pathlib.Path(path).name / "device/name").strip()
+        if name and name not in names:
+            names.append(name)
+    return names
+
+
 def main() -> int:
+    if sys.argv[1:] == ["--touch-names"]:  # used by install.sh's labwc setup
+        print("\n".join(touch_device_names()))
+        return 0
+    if os.environ.get("STATUS_BACKEND", "") == "window":
+        return run_window()
     screens = open_screens()
     if screens:
         import signal
@@ -1559,6 +1874,8 @@ def main() -> int:
                         ui.tap(x, y, target.width, target.height, has_event=st.event is not None)
                     if ui.tab == "passes":
                         ui.refresh_passes()
+                    elif ui.tab == "race":
+                        ui.refresh_deck()
                 for (fb, kind), on in zip(screens, flags):
                     fb.show(draw_touch(st, ui, fb.width, fb.height) if on else draw_for(st, fb, kind))
                 wait = ui.next_wake(INTERVAL_S) if target is not None else INTERVAL_S

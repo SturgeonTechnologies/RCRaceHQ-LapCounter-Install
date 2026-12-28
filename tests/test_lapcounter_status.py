@@ -836,3 +836,177 @@ def test_touch_tabs_render_at_screen_size(monkeypatch, size):
     ui.pending = "poweroff"
     ls.draw_touch(healthy(), ui, *size, now=0)
     assert "Shut down?" in said
+
+
+# Race tab (Stream Deck, --rd-station)
+
+DECK_STATE = {"heat": {"name": "Heat 3"}, "phase": "running", "muted": False, "has_next": True,
+              "clips": [{"slot": "clip1", "label": "Air horn"}, {"slot": "clip2", "label": "Cheer"}]}
+
+
+@pytest.fixture
+def deck(monkeypatch):
+    """Deck on, token present, app answering; returns the list of POSTed bodies."""
+    monkeypatch.setattr(ls, "DECK_ON", True)
+    monkeypatch.setattr(ls, "deck_token", lambda: "secret")
+    posts = []
+
+    def fake_call(method, path, body=None):
+        if method == "GET":
+            return 200, dict(DECK_STATE)
+        posts.append((path, body))
+        return 200, {"ok": True}
+    monkeypatch.setattr(ls, "deck_call", fake_call)
+    return posts
+
+
+def _race_ui():
+    ui = ls.TouchUI(clock=lambda: 0.0, spawn=lambda fn: fn())
+    ui.tab = "race"
+    ui.refresh_deck(force=True)
+    return ui
+
+
+def test_race_tab_only_with_deck(monkeypatch):
+    assert "race" not in ls.tabs()
+    monkeypatch.setattr(ls, "DECK_ON", True)
+    assert ls.tabs() == ("status", "race", "passes", "rdqr", "system")
+    w, h = 800, 480
+    assert list(ls.tab_rects(w, h)) == list(ls.tabs())
+    assert ls.tab_at(int(1.5 * w / 5), h - 2, w, h) == "race"
+
+
+@pytest.mark.parametrize("size", [(480, 320), (800, 480), (1024, 600)])
+def test_race_tiles_tap_to_actions(deck, size):
+    w, h = size
+    ui = _race_ui()
+    rects = dict(zip(ls.DECK_KEYS, ls.deck_grid(w, h, len(ls.DECK_KEYS))))
+    for key, action in [("start", "start"), ("call", "call"), ("mute", "mute"), ("next", "next")]:
+        ui.tap(*_centre(rects[key]), w, h)
+        assert deck[-1] == ("/api/deck/action", {"action": action})
+    assert len(deck) == 4
+
+
+def test_race_stop_needs_confirm(deck):
+    w, h = 800, 480
+    ui = _race_ui()
+    rects = dict(zip(ls.DECK_KEYS, ls.deck_grid(w, h, len(ls.DECK_KEYS))))
+    ui.tap(*_centre(rects["stop"]), w, h)
+    assert deck == [] and ui.pending == "stop"
+    ui.tap(*_centre(ls.confirm_rects(w, h)["cancel"]), w, h)
+    assert deck == [] and ui.pending is None
+    ui.tap(*_centre(rects["stop"]), w, h)
+    ui.tap(*_centre(ls.confirm_rects(w, h)["confirm"]), w, h)
+    assert deck == [("/api/deck/action", {"action": "stop"})]
+    ui.tap(*_centre(rects["stop"]), w, h)
+    ui.clock = lambda: ls.CONFIRM_TIMEOUT_S + 1
+    ui.expire()
+    assert ui.pending is None
+
+
+def test_race_clips(deck):
+    w, h = 800, 480
+    ui = _race_ui()
+    rects = dict(zip(ls.DECK_KEYS, ls.deck_grid(w, h, len(ls.DECK_KEYS))))
+    ui.tap(*_centre(rects["clips"]), w, h)
+    assert ui.deck_clips_view and deck == []
+    grid = ls.deck_grid(w, h, 6)
+    ui.tap(*_centre(grid[1]), w, h)
+    assert deck == [("/api/deck/action", {"action": "clip", "slot": "clip2"})]
+    ui.tap(*_centre(grid[4]), w, h)  # empty slot: nothing
+    assert len(deck) == 1
+    ui.tap(*_centre(grid[5]), w, h)  # Back
+    assert not ui.deck_clips_view
+
+
+def test_race_refused_shows_reason(monkeypatch, deck):
+    monkeypatch.setattr(ls, "deck_call", lambda m, p, b=None: (200, dict(DECK_STATE)) if m == "GET"
+                        else (409, {"error": "heat on track"}))
+    ui = _race_ui()
+    ui.deck_act("Next heat", "next")
+    assert ui.message == "" and "refused (409): heat on track" in ui.deck_msg
+
+
+@pytest.mark.parametrize("size", [(480, 320), (1024, 600)])
+def test_race_tab_renders(monkeypatch, deck, size):
+    said = _said(monkeypatch)
+    ui = _race_ui()
+    img = ls.draw_touch(healthy(), ui, *size, now=0)
+    assert img.size == size
+    for label in ("Start countdown", "Stop / Abort", "Call heat", "Club clips", "Audio / Mute", "Next heat"):
+        assert label in said
+    assert "Heat 3 · RACING" in said
+    said.clear()
+    ui.deck_clips_view = True
+    ls.draw_touch(healthy(), ui, *size, now=0)
+    assert "Air horn" in said and "Back" in said
+    said.clear()
+    ui.deck_clips_view = False
+    ui.pending = "stop"
+    ls.draw_touch(healthy(), ui, *size, now=0)
+    assert "Confirm" in said and "Cancel" in said
+
+
+def test_race_tab_when_app_down(monkeypatch):
+    """No token / app down: the tab explains itself, taps do nothing, other tabs still draw."""
+    monkeypatch.setattr(ls, "DECK_ON", True)
+    monkeypatch.setattr(ls, "deck_call", lambda *a, **k: (0, None))
+    monkeypatch.setattr(ls, "deck_token", lambda: None)
+    said = _said(monkeypatch)
+    ui = ls.TouchUI(clock=lambda: 0.0, spawn=lambda fn: fn())
+    ui.tab = "race"
+    ui.refresh_deck(force=True)
+    assert not ui.deck_ok
+    ls.draw_touch(healthy(app_ok=False), ui, 800, 480, now=0)
+    assert "No deck token on this Pi" in said
+    ui.tap(*_centre(ls.deck_grid(800, 480, 6)[0]), 800, 480)
+    for tab in ls.tabs():
+        ui.tab = tab
+        assert ls.draw_touch(healthy(app_ok=False), ui, 800, 480, now=0).size == (800, 480)
+
+
+def test_touch_device_names(monkeypatch):
+    monkeypatch.setattr(ls, "find_touch_devices",
+                        lambda *a, **k: [("/dev/input/event4", "mt"), ("/dev/input/event5", "st")])
+    names = {"event4": "BTT HDMI7 Touch", "event5": "BTT HDMI7 Touch"}
+    monkeypatch.setattr(ls, "_read", lambda p: names.get(pathlib.Path(p).parent.parent.name, ""))
+    assert ls.touch_device_names() == ["BTT HDMI7 Touch"]
+
+
+def test_deck_call_sends_token_and_handles_errors(monkeypatch, tmp_path):
+    tok = tmp_path / "deck.token"
+    tok.write_text("abc123\n")
+    monkeypatch.setattr(ls, "DECK_TOKEN_FILE", str(tok))
+    seen = {}
+
+    class _Resp:
+        status = 200
+
+        def __init__(self, body):
+            self._b = body
+
+        def read(self):
+            return self._b
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    def urlopen(req, timeout=0):
+        seen["token"] = req.get_header("X-local-deck-token")
+        seen["url"], seen["data"], seen["method"] = req.full_url, req.data, req.get_method()
+        return _Resp(b'{"ok": true}')
+    monkeypatch.setattr(ls.urllib.request, "urlopen", urlopen)
+    code, data = ls.deck_call("POST", "/api/deck/action", {"action": "start"})
+    assert (code, data) == (200, {"ok": True})
+    assert seen["token"] == "abc123" and seen["method"] == "POST"
+    assert seen["url"].endswith("/api/deck/action") and b'"start"' in seen["data"]
+
+    def boom(req, timeout=0):
+        raise OSError("down")
+    monkeypatch.setattr(ls.urllib.request, "urlopen", boom)
+    assert ls.deck_call("GET", "/api/deck/state") == (0, None)
+    tok.unlink()
+    assert ls.deck_call("GET", "/api/deck/state") == (0, None)

@@ -54,6 +54,21 @@
 #                        Pis that open http://race/tv on the event Wi-Fi go
 #                        straight to it, with no welcome page. Kept on re-runs;
 #                        --tv turns it back on.
+#   --rd-station         Make this lap counter an all-in-one Race Director
+#                        station: the main HDMI monitor shows the full web app
+#                        (http://localhost/) in a full-screen Chromium with
+#                        keyboard and mouse, and the touchscreen becomes a
+#                        Stream Deck (Race tab: countdown, abort, call heat,
+#                        clips, mute, next heat) plus the Passes, QR and
+#                        Status / System tabs. Needs a Raspberry Pi 4 or newer.
+#                        The browser runs at low CPU priority so the decoder
+#                        always wins. Off by default; kept on re-runs
+#                        (--no-rd-station turns it off again).
+#   --rd-touch-output NAME
+#                        With --rd-station: the output the touchscreen is
+#                        plugged into, e.g. DSI-1, HDMI-A-1, HDMI-A-2
+#                        (default: DSI-1 if a DSI panel is connected, else
+#                        HDMI-A-2). The main monitor gets the other HDMI.
 #
 # TV display Pi (a second Pi on a TV's HDMI, showing the race all day):
 #   --display            Make THIS Pi a TV display instead of a lap counter: it
@@ -179,6 +194,8 @@ LCD_MODEL=""          # "" = leave as is, none = remove, else a model below
 LCD_ROTATE=270
 
 TV=""                 # "" = leave as is (on for a new install), on, off
+RD_STATION=""         # "" = leave as is (off for a new install), on, off (--rd-station)
+RD_TOUCH_OUTPUT=""    # "" = auto-detect when the session starts
 DISPLAY_MODE=0        # 1 = set this Pi up as a TV display (--display)
 TV_HOST=""            # display: lap counter to show ("" = AP_ADDRESS)
 IGNORE_LICENSE_UPDATES=0
@@ -297,6 +314,9 @@ parse_args() {
             --tv)          TV=on ;;
             --no-tv)       TV=off ;;
             --ignore-license-updates) IGNORE_LICENSE_UPDATES=1 ;;
+            --rd-station)  RD_STATION=on ;;
+            --no-rd-station) RD_STATION=off ;;
+            --rd-touch-output) RD_TOUCH_OUTPUT=${2:?--rd-touch-output needs an output name (DSI-1, HDMI-A-2, ...)}; RD_STATION=on; shift ;;
             --display)     DISPLAY_MODE=1 ;;
             --tv-host)     TV_HOST=${2:?--tv-host needs a host or IP}; DISPLAY_MODE=1; shift ;;
             -*)            die "Unknown option: $1 (see --help)" ;;
@@ -324,6 +344,12 @@ parse_args() {
     [[ -z $LCD_MODEL || $LCD_MODEL == none ]] || lcd_profile "$LCD_MODEL" \
         || die "--lcd '$LCD_MODEL' isn't a known screen. Known: $LCD_MODELS (or none)"
     [[ $LCD_ROTATE =~ ^(0|90|180|270)$ ]] || die "--lcd-rotate must be 0, 90, 180 or 270"
+    [[ -z $RD_TOUCH_OUTPUT || $RD_TOUCH_OUTPUT =~ ^(DSI|HDMI-A)-[0-9]$ ]] \
+        || die "--rd-touch-output must look like DSI-1, HDMI-A-1 or HDMI-A-2"
+    [[ $RD_STATION != on || $DISPLAY_MODE -eq 0 ]] \
+        || die "--rd-station is for a lap counter; --display is for a separate TV Pi. Pick one."
+    [[ $RD_STATION != on || $WITH_SCREEN -eq 1 ]] \
+        || die "--rd-station needs the status screen (it is the touchscreen Stream Deck); drop --no-screen."
     [[ -z $TV_HOST || $TV_HOST =~ ^[A-Za-z0-9]([A-Za-z0-9.-]{0,252})(:[0-9]{1,5})?$ ]] \
         || die "--tv-host must be a host name or IP (optionally :port), like 10.77.0.1 or racepi.local"
 
@@ -346,6 +372,13 @@ load_saved_options() {
         [[ $TV == off ]] || TV=on
     fi
     [[ -n $TV_HOST ]] || TV_HOST=$AP_ADDRESS
+    # A Race Director station stays one on re-runs (and remote updates).
+    if [[ -z $RD_STATION ]]; then
+        RD_STATION=$(state_value "$STATE_FILE" RD_STATION)
+        [[ $RD_STATION == on ]] || RD_STATION=off
+        [[ -n $RD_TOUCH_OUTPUT ]] || RD_TOUCH_OUTPUT=$(state_value "$STATE_FILE" RD_TOUCH_OUTPUT)
+    fi
+    [[ $RD_STATION == on ]] && WITH_SCREEN=1
 
     # "current": the build this Pi runs now (latest on a Pi with none yet).
     if [[ $TAG == current ]]; then
@@ -1646,6 +1679,8 @@ setup_status_screen() {
     # Pillow + fonts draw the colour dashboard (qrcode: its scan-me code); without a framebuffer the
     # script falls back to coloured console text.
     apt_install python3-pil python3-qrcode fonts-dejavu-core
+    # The Stream Deck window is painted with SDL (Wayland), only with --rd-station.
+    [[ $RD_STATION != on ]] || apt_install python3-pygame
 
     local script
     script=$(mktemp)
@@ -1653,14 +1688,46 @@ setup_status_screen() {
     install -o root -g root -m 0755 "$script" /usr/local/sbin/lapcounter-status
     rm -f "$script"
 
+    # --rd-station: no console. The touch UI is one window that labwc puts on
+    # the touchscreen's output; it runs as root to read the deck token.
+    local unit_head unit_tty unit_env=""
+    if [[ $RD_STATION == on ]]; then
+        local uid
+        uid=$(id -u "$TARGET_USER")
+        unit_head="After=network-online.target openstint.service race-portal.service ${RD_UNIT##*/}
+BindsTo=${RD_UNIT##*/}"
+        unit_env="Environment=STATUS_BACKEND=window
+Environment=STATUS_DECK=on
+Environment=STATUS_TOUCH=on
+Environment=STATUS_DECK_TOKEN_FILE=${APP_DATA_DIR}/deck.token
+Environment=SDL_VIDEODRIVER=wayland
+Environment=XDG_RUNTIME_DIR=/run/user/${uid}
+Environment=WAYLAND_DISPLAY=wayland-0
+CPUWeight=50
+Nice=5
+ExecStartPre=/usr/bin/timeout 60 /bin/sh -c 'until [ -S /run/user/${uid}/wayland-0 ]; do sleep 1; done'"
+        unit_tty="StandardInput=null
+StandardOutput=journal
+StandardError=journal"
+    else
+        unit_head="After=network-online.target openstint.service race-portal.service getty@tty1.service
+Conflicts=getty@tty1.service"
+        unit_tty="StandardInput=null
+StandardOutput=tty
+StandardError=journal
+TTYPath=/dev/tty1
+TTYReset=yes
+TTYVHangup=yes"
+    fi
+
     write_file "$unit" 0644 <<EOF || true
 # Managed by RC Race HQ install.sh.
 [Unit]
-Description=Lap counter status screen (tty1)
-After=network-online.target openstint.service race-portal.service getty@tty1.service
-Conflicts=getty@tty1.service
+Description=Lap counter status screen$([[ $RD_STATION == on ]] && echo ' (touchscreen Stream Deck)' || echo ' (tty1)')
+${unit_head}
 
 [Service]
+${unit_env}
 Environment=STATUS_APP_PORT=${APP_PORT}
 Environment=STATUS_WIRED_IF=${WIRED_IF}
 Environment=STATUS_WIFI_IF=${WIFI_IF}
@@ -1668,12 +1735,7 @@ Environment=STATUS_STATE_FILE=${STATE_FILE}
 Environment=STATUS_RACE_URL=http://${AP_FQDN}/
 Environment=STATUS_LCD_WAIT=${lcd_wait}
 ExecStart=/usr/bin/python3 -I /usr/local/sbin/lapcounter-status
-StandardInput=null
-StandardOutput=tty
-StandardError=journal
-TTYPath=/dev/tty1
-TTYReset=yes
-TTYVHangup=yes
+${unit_tty}
 Restart=always
 RestartSec=3
 
@@ -1689,7 +1751,224 @@ EOF
     systemctl daemon-reload
     systemctl enable --quiet lapcounter-status.service
     systemctl restart lapcounter-status.service
-    ok "Status screen on the console (tty1)"
+    if [[ $RD_STATION == on ]]; then
+        ok "Touchscreen Stream Deck (Race tab) on the touchscreen"
+    else
+        ok "Status screen on the console (tty1)"
+    fi
+}
+
+# ════════════════════════════════════════════════════════════════════════════
+#  Race Director station (--rd-station)
+# ════════════════════════════════════════════════════════════════════════════
+#
+# One Pi, two screens. The main HDMI monitor runs labwc (a small Wayland
+# compositor) with one full-screen Chromium on the web app; keyboard and mouse
+# work as on any PC. The touchscreen shows lapcounter-status's own window (the
+# Stream Deck + troubleshooting tabs), pinned to its output by labwc, and the
+# touchscreen's input device is mapped to that output only, so taps never move
+# the mouse cursor on the race monitor. Chromium and labwc run at low CPU
+# priority; the decoder gets a boost. Without --rd-station none of this is
+# installed (no browser, no compositor).
+
+readonly RD_UNIT=/etc/systemd/system/lapcounter-rd.service
+readonly RD_LAUNCHER=/usr/local/sbin/lapcounter-rd-launcher
+readonly RD_CONFIG=/usr/local/sbin/lapcounter-rd-config
+readonly RD_CONF=/etc/lapcounter-rd.conf
+readonly RD_PAM=/etc/pam.d/lapcounter-rd
+readonly RD_DROPIN_DIR=/etc/systemd/system/openstint.service.d
+readonly RD_URL="http://localhost/"
+
+remove_rd_station() {
+    [[ -f $RD_UNIT ]] || return 0
+    systemctl disable --now --quiet lapcounter-rd.service || true
+    rm -f "$RD_UNIT" "$RD_LAUNCHER" "$RD_CONFIG" "$RD_CONF" "$RD_PAM" "$RD_DROPIN_DIR/10-rd-priority.conf"
+    rmdir "$RD_DROPIN_DIR" 2>/dev/null || true
+    systemctl daemon-reload
+    systemctl enable --quiet getty@tty1.service 2>/dev/null || true
+    systemctl start getty@tty1.service 2>/dev/null || true
+    info "Race Director station turned off (--no-rd-station). Its packages are left installed."
+}
+
+setup_rd_station() {
+    if [[ $RD_STATION != on ]]; then
+        remove_rd_station
+        return 0
+    fi
+
+    if grep -qsE 'Raspberry Pi [1-3]( |$)|Zero' /proc/device-tree/model; then
+        warn "--rd-station is meant for a Raspberry Pi 4 or newer; this one will struggle."
+    fi
+
+    apt_update
+    apt_install labwc fonts-dejavu-core
+    if apt-cache show chromium >/dev/null 2>&1 && ! is_installed chromium-browser; then
+        apt_install chromium
+    else
+        apt_install chromium-browser
+    fi
+    usermod -aG video,render,input,audio "$TARGET_USER"
+
+    local changed=0
+
+    # Which output is the touchscreen (empty = decided at each start).
+    write_file "$RD_CONF" 0644 <<EOF && changed=1 || true
+# Managed by RC Race HQ install.sh (--rd-station).
+$([[ -n $RD_TOUCH_OUTPUT ]] && echo "TOUCH_OUTPUT=${RD_TOUCH_OUTPUT}")
+EOF
+
+    # Runs as root before labwc: finds the outputs and the touchscreen, writes
+    # labwc's config for this boot.
+    write_file "$RD_CONFIG" 0755 <<'EOF' && changed=1 || true
+#!/bin/bash
+# Managed by RC Race HQ install.sh (--rd-station). Usage: lapcounter-rd-config USER
+# Writes ~USER/.config/labwc/rc.xml: the touchscreen's input device is mapped to
+# the touchscreen's output only, the Stream Deck window goes full screen on that
+# output, and Chromium goes on the main monitor.
+user=$1
+home=$(getent passwd "$user" | cut -d: -f6)
+[[ -n $home ]] || exit 0
+touch_out=$(sed -n 's/^TOUCH_OUTPUT=//p' /etc/lapcounter-rd.conf 2>/dev/null | tail -1)
+if [[ -z $touch_out ]]; then
+    touch_out=HDMI-A-2
+    for s in /sys/class/drm/card*-DSI-*/status; do
+        if [[ -r $s ]] && grep -qx connected "$s"; then
+            n=${s%/status}
+            touch_out=${n#*-}
+            break
+        fi
+    done
+fi
+main_out=HDMI-A-1
+[[ $touch_out != HDMI-A-1 ]] || main_out=HDMI-A-2
+esc() { sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g' -e 's/"/\&quot;/g'; }
+tmp=$(mktemp)
+{
+    echo '<?xml version="1.0"?>'
+    echo '<labwc_config>'
+    while IFS= read -r name; do
+        [[ -n $name ]] || continue
+        printf '  <touch deviceName="%s" mapToOutput="%s"/>\n' "$(printf '%s' "$name" | esc)" "$touch_out"
+    done < <(python3 -I /usr/local/sbin/lapcounter-status --touch-names 2>/dev/null)
+    echo '  <windowRules>'
+    echo '    <windowRule title="lapcounter-deck" serverDecoration="no">'
+    echo "      <action name=\"MoveToOutput\" output=\"$touch_out\"/>"
+    echo '      <action name="ToggleFullscreen"/>'
+    echo '    </windowRule>'
+    echo '    <windowRule identifier="chromium*">'
+    echo "      <action name=\"MoveToOutput\" output=\"$main_out\"/>"
+    echo '    </windowRule>'
+    echo '  </windowRules>'
+    echo '</labwc_config>'
+} >"$tmp"
+install -D -o "$user" -g "$user" -m 0644 "$tmp" "$home/.config/labwc/rc.xml"
+rm -f "$tmp"
+echo "lapcounter-rd-config: touchscreen output $touch_out, main monitor $main_out" >&2
+EOF
+
+    write_file "$RD_LAUNCHER" 0755 <<'EOF' && changed=1 || true
+#!/bin/bash
+# Managed by RC Race HQ install.sh (--rd-station). Runs inside labwc.
+# Waits for the app, opens it full screen (keyboard and mouse work), and starts
+# over if the app goes away and comes back. Exiting ends labwc; systemd
+# starts it again.
+url=$1
+browser=$(command -v chromium || command -v chromium-browser)
+up() { curl -fs -m 4 -o /dev/null "$url"; }
+until up; do sleep 3; done
+"$browser" --kiosk --noerrdialogs --disable-infobars \
+    --disable-session-crashed-bubble --disable-features=Translate \
+    --check-for-update-interval=31536000 --no-first-run \
+    --ozone-platform=wayland --autoplay-policy=no-user-gesture-required \
+    --user-data-dir="${HOME}/.config/lapcounter-rd-chromium" "$url" &
+pid=$!
+down=0
+while kill -0 "$pid" 2>/dev/null; do
+    sleep 5
+    if up; then
+        if [[ $down -ge 2 ]]; then kill "$pid"; exit 1; fi
+        down=0
+    else
+        down=$((down + 1))
+    fi
+done
+exit 1
+EOF
+
+    write_file "$RD_PAM" 0644 <<'EOF' && changed=1 || true
+# Managed by RC Race HQ install.sh (--rd-station): login session for labwc.
+auth     required pam_unix.so nullok
+account  required pam_unix.so
+session  required pam_unix.so
+session  required pam_systemd.so
+EOF
+
+    # Low priority for the browser and compositor (CPUWeight is the share
+    # under contention, Nice the scheduler priority); the decoder gets more.
+    write_file "$RD_UNIT" 0644 <<EOF && changed=1 || true
+# Managed by RC Race HQ install.sh (--rd-station).
+[Unit]
+Description=RC Race HQ Race Director station (labwc + Chromium on ${RD_URL})
+After=systemd-user-sessions.service plymouth-quit-wait.service network-online.target openstint.service
+Wants=network-online.target
+Conflicts=getty@tty1.service
+
+[Service]
+User=${TARGET_USER}
+PAMName=lapcounter-rd
+TTYPath=/dev/tty1
+TTYReset=yes
+TTYVHangup=yes
+TTYVTDisallocate=yes
+StandardInput=tty-fail
+StandardOutput=journal
+StandardError=journal
+UtmpIdentifier=tty1
+UtmpMode=user
+Nice=10
+CPUWeight=20
+ExecStartPre=+${RD_CONFIG} ${TARGET_USER}
+ExecStart=/usr/bin/labwc -s "${RD_LAUNCHER} ${RD_URL}"
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+    write_file "$RD_DROPIN_DIR/10-rd-priority.conf" 0644 <<'EOF' && changed=1 || true
+# Managed by RC Race HQ install.sh (--rd-station): decoding beats the browser.
+[Service]
+Nice=-5
+CPUWeight=200
+EOF
+
+    # A desktop image's login screen would fight labwc for the screens.
+    if systemctl is-enabled --quiet display-manager.service 2>/dev/null; then
+        systemctl disable --quiet display-manager.service || true
+        systemctl set-default multi-user.target >/dev/null
+        warn "Turned off the desktop login screen; this Pi now boots straight to the race director page."
+    fi
+    local cmdline
+    for cmdline in /boot/firmware/cmdline.txt /boot/cmdline.txt; do
+        [[ -f $cmdline ]] || continue
+        grep -qw 'consoleblank=0' "$cmdline" || sed -i '1s/$/ consoleblank=0/' "$cmdline"
+        break
+    done
+
+    systemctl daemon-reload
+    systemctl disable --quiet getty@tty1.service 2>/dev/null || true
+    systemctl enable --quiet lapcounter-rd.service
+    # A new decoder priority applies at its next start; no heat is on track now.
+    if [[ $changed -eq 1 ]] && systemctl is-active --quiet openstint.service; then
+        systemctl restart openstint.service || true
+    fi
+    # First run: the status service (installed next) pulls labwc up. On a re-run
+    # with changes, restart it here (the status service follows via BindsTo).
+    if [[ $changed -eq 1 ]] && systemctl is-active --quiet lapcounter-rd.service; then
+        systemctl restart lapcounter-rd.service
+    fi
+    ok "Race Director station: main monitor -> ${RD_URL} (Chromium), touchscreen -> Stream Deck"
 }
 
 # ════════════════════════════════════════════════════════════════════════════
@@ -1738,6 +2017,8 @@ EVENT_WIFI=$([[ $WITH_AP -eq 1 ]] && echo on || echo off)
 SSID=${AP_SSID}
 COUNTRY=${AP_COUNTRY}
 SCREEN=$([[ $WITH_SCREEN -eq 1 ]] && echo on || echo off)
+RD_STATION=${RD_STATION}
+RD_TOUCH_OUTPUT=${RD_TOUCH_OUTPUT}
 USER=${TARGET_USER}
 INSTALL_REF=${INSTALL_REF}
 LCD=${lcd_state}
@@ -1759,6 +2040,10 @@ print_summary() {
         if [[ $TV != off ]]; then
             printf '  TV screens:   http://%s/tv, or a display Pi:  ... | sudo bash -s -- --display\n' "$AP_ADDRESS"
         fi
+    fi
+    if [[ $RD_STATION == on ]]; then
+        printf '  RD station:   main HDMI monitor shows %s (keyboard + mouse); the touchscreen is the Stream Deck\n' "$RD_URL"
+        printf '                Logs: journalctl -u lapcounter-rd -u lapcounter-status -f\n'
     fi
     printf '  Pair a club:  open the app -> Settings -> Link, enter the code from RC Race HQ\n'
     printf '  Learn a car:  openstint-learn <transponder number>\n'
@@ -2012,6 +2297,7 @@ main() {
 
     step "Screen"
     setup_lcd
+    setup_rd_station
     setup_status_screen
 
     step "Check"

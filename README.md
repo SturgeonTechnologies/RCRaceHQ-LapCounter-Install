@@ -54,6 +54,8 @@ curl -fsSL https://raw.githubusercontent.com/SturgeonTechnologies/RCRaceHQ-LapCo
 | `--lcd MODEL` | left as is | Set up a small SPI LCD on the GPIO header: `waveshare35a` (Waveshare / SpotPear 3.5" RPi LCD (A), incl. V3). `none` removes one set up earlier. Reboot once afterwards. See [Small LCD](#small-lcd). |
 | `--lcd-rotate DEG` | `270` | LCD rotation: `0`, `90`, `180` or `270`. |
 | `--no-tv` | TV page on | Give TVs on the event Wi-Fi the welcome page like phones. Normally `http://race/tv` (and `http://10.77.0.1/tv`) opens straight away so TV screens and [display Pis](#tv-displays) just work. Kept on re-runs; `--tv` turns it back on. |
+| `--rd-station` | off | Make this lap counter an all-in-one [Race Director station](#race-director-station): web app on the main HDMI monitor, Stream Deck on the touchscreen. Kept on re-runs; `--no-rd-station` turns it off. |
+| `--rd-touch-output NAME` | auto | With `--rd-station`: the output the touchscreen is on (`DSI-1`, `HDMI-A-1`, `HDMI-A-2`). Auto = `DSI-1` if a DSI panel is connected, else `HDMI-A-2`. |
 | `--display` | — | Set up **this** Pi as a [TV display](#tv-displays) instead of a lap counter. |
 | `--tv-host HOST` | `10.77.0.1` | With `--display`: the lap counter to show. The default is the lap counter's address on its own event Wi-Fi. |
 | `--ignore-license-updates` | off | On a lap counter with a [standalone license](#standalone-license), install a build released after the license's updates ended. Normally the installer keeps the build you have instead. |
@@ -172,6 +174,47 @@ other screen and the LCD keeps its dashboard.
 `STATUS_TOUCH=off` in the service turns touch off, `STATUS_TOUCH=on` shows the
 touch UI even when no touch device is found, and
 `STATUS_TOUCH_DEV=/dev/input/eventN` uses one specific input device.
+
+### Race Director station
+
+For a Race Director who wants one box on the table: a Raspberry Pi 4 or newer
+with the main HDMI monitor (keyboard and mouse) and a touchscreen.
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/SturgeonTechnologies/RCRaceHQ-LapCounter-Install/main/install.sh | sudo bash -s -- --rd-station
+```
+
+- **Main monitor:** [labwc](https://labwc.github.io/) (a small Wayland
+  compositor) runs one full-screen Chromium on `http://localhost/`: the full web
+  app, with keyboard and mouse. `lapcounter-rd.service` runs it, restarts the
+  page if the app restarts, and never blanks the screen.
+- **Touchscreen:** the status screen's touch UI, as one full-screen window that
+  labwc puts on the touchscreen's output (native Python, no second browser).
+  It gets a **Race** tab next to **Status**, **Passes**, **RD QR** and
+  **System**, so troubleshooting still works if the web app is down.
+- **Race tab:** six big tiles: **Start countdown**, **Stop / Abort** (asks
+  Confirm / Cancel), **Call heat**, **Club clips** (opens the club's clip
+  slots), **Audio / Mute** and **Next heat**. They call the app's local-only
+  deck API (`/api/deck/*` on `127.0.0.1`) with the token in
+  `/var/lib/lapcounter/deck.token`, which only root can read, so only
+  `lapcounter-status` (running as root) can press them. Without the token or
+  while the app is down, the tab says so and the other tabs keep working.
+- **Taps stay on the touchscreen:** the touchscreen's input device is mapped to
+  its output in labwc's config (`~/.config/labwc/rc.xml`, rewritten on each
+  start), so touching it never moves the mouse cursor on the main monitor.
+- **Priority:** the compositor and Chromium run with `Nice=10` / `CPUWeight=20`;
+  `openstint.service` gets `Nice=-5` / `CPUWeight=200`, so decoding comes first.
+- **Screens:** one DSI touchscreen plus HDMI, or two HDMI screens (a BigTreeTech
+  HDMI5/HDMI7 on one micro-HDMI port, the race monitor on the other). By
+  default the touchscreen is `DSI-1` when a DSI panel is connected and else
+  `HDMI-A-2`, and the main monitor is the other HDMI. Plugged the other way
+  round? Add `--rd-touch-output HDMI-A-1`.
+- **Plain installs stay lean:** without `--rd-station` no browser, compositor
+  or pygame is installed, and the status screen stays on the console (tty1).
+  `--no-rd-station` removes the station's services and files again (packages
+  stay) and gives tty1 back to the status screen.
+- Logs: `journalctl -u lapcounter-rd -u lapcounter-status -f`.
+  `--rd-station` can't be combined with `--display` or `--no-screen`.
 
 **No Wi-Fi hardware.** When the Pi has no `wlan*` interface (for example a
 BigTreeTech CM wired into a router), the Wi-Fi section is left off the
