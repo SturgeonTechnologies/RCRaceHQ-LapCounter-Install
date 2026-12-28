@@ -76,6 +76,87 @@ def test_noisy_rf():
     assert not ls.problems(healthy(decoder={"online": True, "noise": -38.0}))
 
 
+MY_OK = {"online": True, "statusLate": False, "decoderId": "1234567",
+         "summary": "noise 20 · 31C · 12.1V · #1234567"}
+
+
+def mylaps(my=None, **kw):
+    dec = {"source": "mylaps", "online": True, "mylaps": dict(MY_OK, **(my or {}))}
+    base = dict(sdr_present=False, decoder_active=False, decoder=dec)
+    base.update(kw)
+    return healthy(**base)
+
+
+def both(my=None, sdr=None, **kw):
+    dec = {"source": "mylaps", "mylaps": dict(MY_OK, **(my or {}))}
+    base = dict(sdr_present=True, decoder_active=True, decoder=dec)
+    base.update(kw)
+    return healthy(**base)
+
+
+def test_rtl_sdr_only_unchanged():
+    st = healthy(decoder={"source": "openstint", "online": True, "noise": -41.2})
+    assert [b["key"] for b in ls.decoder_boxes(st)] == ["sdr"]
+    assert not ls.problems(st)
+    assert "All OK  noise -41 dBFS" in text(st)
+
+
+def test_mylaps_only_ok_has_no_sdr_errors():
+    st = mylaps()
+    assert [b["key"] for b in ls.decoder_boxes(st)] == ["mylaps"]
+    assert ls.problems(st) == []
+    out = text(st)
+    assert "SDR" not in out and "Decoder stopped" not in out
+    assert "MyLaps RC4: OK" in out and "12.1V" in out
+    px = ls.draw_screen(st, now=0).getpixel((460, 306))
+    assert px[1] > px[0]
+
+
+@pytest.mark.parametrize("my", [{"online": False}, {"statusLate": True}])
+def test_mylaps_only_offline_or_late_is_red(my):
+    st = mylaps(my)
+    found = ls.problems(st)
+    assert len(found) == 1 and found[0].startswith("MyLaps RC4")
+    assert "SDR not plugged in (USB)" not in found
+    px = ls.draw_screen(st, now=0).getpixel((460, 306))
+    assert px[0] > px[1]
+    assert "MyLaps RC4: PROBLEM" in text(st)
+
+
+def test_both_decoders_ok_split_boxes_green():
+    st = both()
+    assert [b["key"] for b in ls.decoder_boxes(st)] == ["sdr", "mylaps"]
+    assert ls.problems(st) == []
+    img = ls.draw_screen(st, now=0)
+    for x in (60, 420):
+        px = img.getpixel((x, 306))
+        assert px[1] > px[0]
+    assert img.getpixel((240, 306)) == ls.BG  # gap between the two boxes
+
+
+def test_both_decoders_one_red_one_green():
+    # MyLaps offline, SDR healthy.
+    st = both({"online": False})
+    img = ls.draw_screen(st, now=0)
+    left, right = img.getpixel((60, 306)), img.getpixel((420, 306))
+    assert left[1] > left[0] and right[0] > right[1]
+    assert ls.problems(st) == ["MyLaps RC4 offline"]
+    # SDR service stopped, MyLaps healthy.
+    st = both(decoder_active=False)
+    img = ls.draw_screen(st, now=0)
+    left, right = img.getpixel((60, 306)), img.getpixel((420, 306))
+    assert left[0] > left[1] and right[1] > right[0]
+    assert ls.problems(st) == ["Decoder stopped"]
+
+
+def test_both_decoders_other_problem_strip():
+    st = both(portal_active=False)
+    assert ls.problems(st) == ["Web portal (port 80) stopped"]
+    img = ls.draw_screen(st, now=0)
+    px = img.getpixel((300, 306))
+    assert px[0] > px[1]
+
+
 def test_app_and_portal_down():
     found = ls.problems(healthy(app_ok=False, portal_active=False, decoder={}))
     assert "App not answering" in found

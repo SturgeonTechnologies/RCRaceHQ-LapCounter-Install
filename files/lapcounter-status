@@ -204,17 +204,80 @@ def wifi_hardware_present() -> bool:
         return False
 
 
-def problems(st: State) -> list[str]:
+def mylaps_configured(st: State) -> bool:
+    """True when the app reports MyLaps RC4 as the configured decoder."""
+    return st.decoder.get("source") == "mylaps"
+
+
+def show_sdr(st: State) -> bool:
+    """RTL-SDR/OpenStint is shown unless MyLaps is configured and no dongle is plugged in."""
+    return st.sdr_present or not mylaps_configured(st)
+
+
+def sdr_problems(st: State) -> list[str]:
     out = []
     if not st.sdr_present:
         out.append("SDR not plugged in (USB)")
     if not st.decoder_active:
         out.append("Decoder stopped")
-    elif st.sdr_present and st.app_ok and not st.decoder.get("online"):
+    # online/noise in /api/live describe the configured decoder, so they only
+    # speak for the SDR when OpenStint is the configured source.
+    ours = not mylaps_configured(st)
+    if ours and st.decoder_active and st.sdr_present and st.app_ok and not st.decoder.get("online"):
         out.append("Decoder silent: no status lines")
     noise = st.decoder.get("noise")
-    if st.decoder.get("online") and isinstance(noise, (int, float)) and noise > NOISY_DBFS:
+    if ours and st.decoder.get("online") and isinstance(noise, (int, float)) and noise > NOISY_DBFS:
         out.append(f"Noisy RF: {noise:.0f} dBFS (want -40s)")
+    return out
+
+
+def mylaps_problems(st: State) -> list[str]:
+    if not mylaps_configured(st):
+        return []
+    my = st.decoder.get("mylaps") or {}
+    out = []
+    if not my.get("online"):
+        out.append("MyLaps RC4 offline")
+    elif my.get("statusLate"):
+        out.append("MyLaps RC4 status late")
+    return out
+
+
+def mylaps_summary(st: State) -> str:
+    my = st.decoder.get("mylaps") or {}
+    summary = str(my.get("summary") or "").strip()
+    if summary:
+        return summary
+    did = my.get("decoderId")
+    return f"decoder {did}" if did else ""
+
+
+def decoder_boxes(st: State) -> list[dict]:
+    """One entry per decoder to show: name, issues, and a one-line detail."""
+    boxes = []
+    if show_sdr(st):
+        noise = st.decoder.get("noise")
+        detail = ""
+        if not mylaps_configured(st) and isinstance(noise, (int, float)):
+            detail = f"{noise:.0f} dBFS"
+        boxes.append({"key": "sdr", "name": "RTL-SDR / OpenStint", "issues": sdr_problems(st),
+                      "detail": detail, "noise": noise if detail else None})
+    if mylaps_configured(st):
+        boxes.append({"key": "mylaps", "name": "MyLaps RC4", "issues": mylaps_problems(st),
+                      "detail": mylaps_summary(st), "noise": None})
+    return boxes
+
+
+def problems(st: State) -> list[str]:
+    out = []
+    for box in decoder_boxes(st):
+        out.extend(box["issues"])
+    return out + other_problems(st)
+
+
+def other_problems(st: State) -> list[str]:
+    """Everything that is not a decoder issue: app, portal, Wi-Fi."""
+    out = []
     if not st.app_ok:
         out.append("App not answering")
     if not st.portal_active:
@@ -276,9 +339,17 @@ def render(st: State, width: int = 40) -> list[str]:
         lines.append("PROBLEMS")
         lines.extend(f" ! {p}" for p in found)
     else:
-        noise = st.decoder.get("noise")
-        rf = f"  noise {noise:.0f} dBFS" if isinstance(noise, (int, float)) else ""
-        lines.append(f"All OK{rf}")
+        boxes = decoder_boxes(st)
+        if len(boxes) == 1 and boxes[0]["key"] == "sdr":
+            rf = f"  noise {boxes[0]['detail']}" if boxes[0]["detail"] else ""
+            lines.append(f"All OK{rf}")
+        else:
+            lines.append("All OK")
+    for box in decoder_boxes(st):
+        if mylaps_configured(st):
+            ok = "OK" if not box["issues"] else "PROBLEM"
+            extra = f"  {box['detail']}" if box["detail"] and not box["issues"] else ""
+            lines.append(f"{box['name']}: {ok}{extra}")
     return [line[:width] for line in lines]
 
 
@@ -362,6 +433,33 @@ def _noise_bar(draw, x: int, y: int, w: int, noise: float) -> None:
         draw.line((px(mark), y - 2, px(mark), y + 10), fill=DIM)
 
 
+def _draw_dual(d, boxes: list[dict], extra: list[str]) -> None:
+    """Two side-by-side decoder boxes, each green or red on its own. Other
+    problems (app, portal, Wi-Fi) go in a red strip underneath."""
+    bottom = 312 - (30 if extra else 0)
+    for box, (x0, x1) in zip(boxes, ((8, 238), (242, 472))):
+        bad = bool(box["issues"])
+        d.rounded_rectangle((x0, 190, x1, bottom), radius=10,
+                            fill=(58, 20, 20) if bad else (18, 48, 32),
+                            outline=BAD if bad else OKC, width=2)
+        d.text((x0 + 12, 198), box["name"].upper(), font=_font(12, bold=True),
+               fill=BAD if bad else OKC)
+        width = x1 - x0 - 24
+        if bad:
+            for i, msg in enumerate(box["issues"][:3]):
+                d.text((x0 + 12, 222 + i * 20), _fit(d, msg, _font(14), width),
+                       font=_font(14), fill=TEXT)
+        else:
+            d.text((x0 + 12, 218), "✓ OK", font=_font(22, bold=True), fill=OKC)
+            if box["detail"]:
+                d.text((x0 + 12, 252), _fit(d, box["detail"], _font(13), width),
+                       font=_font(13), fill=DIM)
+    if extra:
+        d.rounded_rectangle((8, 286, 472, 312), radius=8, fill=(58, 20, 20), outline=BAD, width=2)
+        more = f"  +{len(extra) - 1} more" if len(extra) > 1 else ""
+        d.text((20, 292), _fit(d, extra[0] + more, _font(13), 440), font=_font(13), fill=TEXT)
+
+
 def draw_screen(st: State, now: float | None = None):
     """The whole screen as a 480x320 Pillow image."""
     from PIL import Image, ImageDraw
@@ -439,7 +537,10 @@ def draw_screen(st: State, now: float | None = None):
     # Health panel.
     found = problems(st)
     box = (8, 190, 472, 312)
-    if found:
+    boxes = decoder_boxes(st)
+    if len(boxes) == 2:
+        _draw_dual(d, boxes, other_problems(st))
+    elif found:
         d.rounded_rectangle(box, radius=10, fill=(58, 20, 20), outline=BAD, width=2)
         d.text((20, 198), "NEEDS ATTENTION", font=_font(13, bold=True), fill=BAD)
         shown = found[:4] if len(found) <= 4 else found[:3]
@@ -452,8 +553,14 @@ def draw_screen(st: State, now: float | None = None):
     else:
         d.rounded_rectangle(box, radius=10, fill=(18, 48, 32), outline=OKC, width=2)
         d.text((20, 200), "✓ All OK", font=_font(24, bold=True), fill=OKC)
-        d.text((20, 234), "SDR · decoder · app · portal", font=_font(13), fill=DIM)
-        noise = st.decoder.get("noise")
+        noise = boxes[0]["noise"] if boxes and boxes[0]["key"] == "sdr" else None
+        if boxes and boxes[0]["key"] == "mylaps":
+            d.text((20, 234), "MyLaps RC4 · app · portal", font=_font(13), fill=DIM)
+            d.text((20, 262), "MyLaps RC4 online", font=_font(15, bold=True), fill=TEXT)
+            if boxes[0]["detail"]:
+                d.text((20, 286), _fit(d, boxes[0]["detail"], _font(13), 440), font=_font(13), fill=DIM)
+        else:
+            d.text((20, 234), "SDR · decoder · app · portal", font=_font(13), fill=DIM)
         if isinstance(noise, (int, float)):
             d.text((460, 212), f"{noise:.0f} dBFS", font=_font(18, bold=True, mono=True),
                    fill=TEXT, anchor="rm")
@@ -540,9 +647,11 @@ def status_strip(st: State) -> list[tuple[str, tuple]]:
     if st.wifi_on and wifi_hardware_present():
         parts.append((f"{st.ssid or 'Event Wi-Fi'} · {st.wifi_clients} joined" if st.wifi_up
                       else "Event Wi-Fi DOWN", DIM if st.wifi_up else BAD))
-    noise = st.decoder.get("noise")
-    if isinstance(noise, (int, float)):
-        parts.append((f"RF {noise:.0f} dBFS", DIM if noise <= NOISY_DBFS else WARN))
+    for box in decoder_boxes(st):
+        if box["key"] == "sdr" and box["noise"] is not None:
+            parts.append((f"RF {box['noise']:.0f} dBFS", DIM if box["noise"] <= NOISY_DBFS else WARN))
+        elif box["key"] == "mylaps" and not box["issues"]:
+            parts.append((f"MyLaps RC4 {box['detail']}".strip(), DIM))
     found = problems(st)
     parts.append(("! " + " · ".join(found), BAD) if found else ("All OK", OKC))
     return parts
