@@ -123,6 +123,89 @@ def test_mylaps_only_offline_or_late_is_red(my):
     assert "MyLaps RC4: PROBLEM" in text(st)
 
 
+def live_mylaps(online=True, late=False, sdr=False):
+    """The decoder object as /api/live returns it: connection state is top-level."""
+    return healthy(sdr_present=sdr, decoder_active=sdr, decoder={
+        "updated_at_ms": 100_000, "noise": 6, "received": 23, "processed": 1,
+        "learn_event": None, "learn_transponder": None, "learn_at_ms": None,
+        "online": online, "seen": True, "age_s": 1.0, "source": "mylaps",
+        "mylaps": {"summary": "noise 6 · 30 °C · 12.1 V · no GPS · decoder 273936",
+                   "noise": 6, "decoderId": 273936, "statusLate": late},
+    })
+
+
+@pytest.mark.parametrize("sdr", [False, True])
+@pytest.mark.parametrize("online,late,expected", [
+    (True, False, []),
+    (False, False, ["MyLaps RC4 offline"]),
+    (False, True, ["MyLaps RC4 offline"]),
+    (True, True, ["MyLaps RC4 status late"]),
+])
+def test_live_api_mylaps_status(sdr, online, late, expected):
+    st = live_mylaps(online=online, late=late, sdr=sdr)
+    assert "online" not in st.decoder["mylaps"]
+    assert ls.mylaps_online(st) is online
+    box = next(b for b in ls.decoder_boxes(st) if b["key"] == "mylaps")
+    assert box["issues"] == expected
+    assert box["detail"] == "noise 6 · 30 °C · 12.1 V · no GPS · decoder 273936"
+    assert ls.problems(st) == expected
+    if sdr:
+        assert ls.decoder_boxes(st)[0]["issues"] == []
+    else:
+        px = ls.draw_screen(st, now=0).getpixel((460, 306))
+        if expected:
+            assert px[0] > px[1]
+            assert "MyLaps RC4: PROBLEM" in text(st)
+        else:
+            assert px[1] > px[0]
+            assert "MyLaps RC4: OK" in text(st)
+    if not expected:
+        assert any("decoder 273936" in part for part, _ in ls.status_strip(st))
+
+
+@pytest.mark.parametrize("top,explicit", [(True, False), (False, True), (True, None)])
+def test_explicit_mylaps_online_takes_precedence(top, explicit):
+    st = live_mylaps(online=top, sdr=True)
+    st.decoder["mylaps"]["online"] = explicit
+    assert ls.mylaps_online(st) is bool(explicit)
+    assert ls.problems(st) == ([] if explicit else ["MyLaps RC4 offline"])
+
+
+def test_live_api_mylaps_never_seen():
+    st = healthy(sdr_present=False, decoder_active=False,
+                 decoder={"online": False, "seen": False, "source": "mylaps"})
+    assert not ls.mylaps_online(st)
+    assert ls.problems(st) == ["MyLaps RC4 offline"]
+    assert ls.mylaps_summary(st) == ""
+
+
+def test_mylaps_summary_falls_back_to_decoder_id():
+    st = live_mylaps()
+    st.decoder["mylaps"]["summary"] = ""
+    assert ls.mylaps_summary(st) == "decoder 273936"
+
+
+def test_mylaps_online_does_not_use_sdr_status():
+    st = healthy(decoder={"source": "openstint", "online": True, "noise": -41.2})
+    assert not ls.mylaps_online(st)
+    assert ls.problems(st) == []
+
+
+def test_mylaps_not_online_when_app_down_or_decoder_empty():
+    assert not ls.mylaps_online(ls.State())
+    assert not ls.mylaps_online(healthy(decoder={}))
+    down = healthy(app_ok=False, decoder={})
+    assert not ls.mylaps_online(down)
+    assert ls.problems(down) == ["App not answering"]
+    for explicit in (False, True):
+        st = live_mylaps()
+        st.app_ok = False
+        if explicit:
+            st.decoder["mylaps"]["online"] = True
+        assert not ls.mylaps_online(st)
+        assert ls.problems(st) == ["MyLaps RC4 offline", "App not answering"]
+
+
 def test_both_decoders_ok_split_boxes_green():
     st = both()
     assert [b["key"] for b in ls.decoder_boxes(st)] == ["sdr", "mylaps"]

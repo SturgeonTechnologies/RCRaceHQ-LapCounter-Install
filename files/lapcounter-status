@@ -231,12 +231,23 @@ def sdr_problems(st: State) -> list[str]:
     return out
 
 
+def mylaps_online(st: State) -> bool:
+    """MyLaps connection state. /api/live reports the configured decoder's
+    connection at decoder.online; an explicit mylaps.online takes precedence."""
+    if not st.app_ok:
+        return False
+    my = st.decoder.get("mylaps") or {}
+    if "online" in my:
+        return bool(my["online"])
+    return mylaps_configured(st) and bool(st.decoder.get("online"))
+
+
 def mylaps_problems(st: State) -> list[str]:
     if not mylaps_configured(st):
         return []
     my = st.decoder.get("mylaps") or {}
     out = []
-    if not my.get("online"):
+    if not mylaps_online(st):
         out.append("MyLaps RC4 offline")
     elif my.get("statusLate"):
         out.append("MyLaps RC4 status late")
