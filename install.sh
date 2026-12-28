@@ -67,8 +67,9 @@
 #   --rd-touch-output NAME
 #                        With --rd-station: the output the touchscreen is
 #                        plugged into, e.g. DSI-1, HDMI-A-1, HDMI-A-2
-#                        (default: DSI-1 if a DSI panel is connected, else
-#                        HDMI-A-2). The main monitor gets the other HDMI.
+#                        (default: DSI-1 if a DSI panel is connected, else the
+#                        smaller of the two HDMI screens). The main monitor
+#                        gets the other HDMI.
 #
 # TV display Pi (a second Pi on a TV's HDMI, showing the race all day):
 #   --display            Make THIS Pi a TV display instead of a lap counter: it
@@ -249,6 +250,8 @@ apt_get() { DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a apt-get "${APT_OPT
 
 apt_install() {
     apt_get install -y -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold "$@" >/dev/null
+    # Downloaded .deb files are only needed once; small SD cards fill up.
+    apt-get clean >/dev/null 2>&1 || true
 }
 
 APT_UPDATED=0
@@ -1461,6 +1464,25 @@ EOF
     info "Pulling and starting the app (first pull takes a few minutes)..."
     ( cd "$APP_DIR" && docker compose up -d --pull missing --remove-orphans --wait --wait-timeout 180 >/dev/null )
     ok "Containers: $(cd "$APP_DIR" && docker compose ps --format '{{.Service}}={{.State}}' | paste -sd ' ')"
+    prune_old_app_images
+}
+
+# After an update the previous build's image stays on disk (about 0.5 GB), and
+# two builds together filled an 8 GB card. Remove this app's images that no
+# container (running or stopped) uses any more. Other images are never touched,
+# and a failure here never fails the install.
+prune_old_app_images() {
+    local used id removed=0
+    used=$(docker ps -aq | xargs -r docker inspect --format '{{.Image}}' 2>/dev/null) || return 0
+    [[ -n $used ]] || return 0   # can't tell what's in use: keep everything
+    while read -r id; do
+        [[ -n $id ]] || continue
+        grep -qF -- "$id" <<<"$used" && continue
+        docker rmi "$id" >/dev/null 2>&1 && removed=$((removed + 1))
+    done < <(docker images --no-trunc --format '{{.ID}}' "$IMAGE_REPO" 2>/dev/null | sort -u)
+    docker image prune -f >/dev/null 2>&1 || true   # dangling layers only
+    [[ $removed -eq 0 ]] || ok "Removed $removed old lap counter image(s) to free disk space"
+    return 0
 }
 
 # ════════════════════════════════════════════════════════════════════════════
@@ -1688,12 +1710,15 @@ setup_status_screen() {
     install -o root -g root -m 0755 "$script" /usr/local/sbin/lapcounter-status
     rm -f "$script"
 
-    # --rd-station: no console. The touch UI is one window that labwc puts on
+    # --rd-station: no console. The touch UI is one window that the compositor puts on
     # the touchscreen's output; it runs as root to read the deck token.
-    local unit_head unit_tty unit_env=""
+    local unit_head unit_tty unit_env="" protect_home=yes
     if [[ $RD_STATION == on ]]; then
         local uid
         uid=$(id -u "$TARGET_USER")
+        # ProtectHome=yes also hides /run/user, so the wait for the compositor's
+        # Wayland socket below would always time out (exit 124).
+        protect_home=no
         unit_head="After=network-online.target openstint.service race-portal.service ${RD_UNIT##*/}
 BindsTo=${RD_UNIT##*/}"
         unit_env="Environment=STATUS_BACKEND=window
@@ -1741,7 +1766,7 @@ RestartSec=3
 
 NoNewPrivileges=yes
 ProtectSystem=strict
-ProtectHome=yes
+ProtectHome=${protect_home}
 PrivateTmp=yes
 RestrictAddressFamilies=AF_INET AF_UNIX AF_NETLINK
 
@@ -1828,19 +1853,63 @@ EOF
 user=$1
 home=$(getent passwd "$user" | cut -d: -f6)
 [[ -n $home ]] || exit 0
+# Output name of a /sys/class/drm connector dir, e.g. card1-HDMI-A-1 -> HDMI-A-1.
+drm_output_name() { local n=${1%/status}; n=${n##*/}; printf '%s\n' "${n#*-}"; }
+
+# Pixel area of a connector's preferred mode (first line of its "modes" file),
+# e.g. 800x480 -> 384000. Prints nothing if it can't be read.
+drm_mode_area() {
+    local mode w h
+    mode=$(head -n1 "${1%/status}/modes" 2>/dev/null) || return 0
+    [[ $mode =~ ^([0-9]+)x([0-9]+) ]] || return 0
+    w=${BASH_REMATCH[1]} h=${BASH_REMATCH[2]}
+    printf '%s\n' "$((w * h))"
+    }
+
+# Connected HDMI outputs, one "NAME AREA" line each (AREA empty if unknown).
+connected_hdmi() {
+    local s
+    for s in /sys/class/drm/card*-HDMI-A-*/status; do
+        [[ -r $s ]] && grep -qx connected "$s" || continue
+        printf '%s %s\n' "$(drm_output_name "$s")" "$(drm_mode_area "$s")"
+    done
+    }
+
 touch_out=$(sed -n 's/^TOUCH_OUTPUT=//p' /etc/lapcounter-rd.conf 2>/dev/null | tail -1)
 if [[ -z $touch_out ]]; then
-    touch_out=HDMI-A-2
     for s in /sys/class/drm/card*-DSI-*/status; do
         if [[ -r $s ]] && grep -qx connected "$s"; then
-            n=${s%/status}
-            touch_out=${n#*-}
+            touch_out=$(drm_output_name "$s")
             break
         fi
     done
 fi
-main_out=HDMI-A-1
-[[ $touch_out != HDMI-A-1 ]] || main_out=HDMI-A-2
+if [[ -z $touch_out ]]; then
+    # No DSI panel: with two HDMI screens (e.g. a BTT HDMI5 800x480 touchscreen
+    # and a 2560x1080 monitor) the touchscreen is the smaller one. Fall back to
+    # HDMI-A-2 unless exactly two HDMI screens are connected and both sizes
+    # are known and different.
+    touch_out=HDMI-A-2
+    mapfile -t hdmi < <(connected_hdmi)
+    if [[ ${#hdmi[@]} -eq 2 ]]; then
+        read -r name_a area_a <<<"${hdmi[0]}"
+        read -r name_b area_b <<<"${hdmi[1]}"
+        if [[ $area_a =~ ^[0-9]+$ && $area_b =~ ^[0-9]+$ && $area_a -ne $area_b ]]; then
+            if [[ $area_a -lt $area_b ]]; then touch_out=$name_a; else touch_out=$name_b; fi
+        fi
+    fi
+fi
+# The main monitor is the other connected HDMI output, else the other HDMI name.
+main_out=""
+while read -r name _; do
+    [[ -n $name && $name != "$touch_out" ]] || continue
+    main_out=$name
+    break
+done < <(connected_hdmi)
+if [[ -z $main_out ]]; then
+    main_out=HDMI-A-1
+    [[ $touch_out != HDMI-A-1 ]] || main_out=HDMI-A-2
+fi
 esc() { sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g' -e 's/"/\&quot;/g'; }
 tmp=$(mktemp)
 {
@@ -1851,12 +1920,20 @@ tmp=$(mktemp)
         printf '  <touch deviceName="%s" mapToOutput="%s"/>\n' "$(printf '%s' "$name" | esc)" "$touch_out"
     done < <(python3 -I /usr/local/sbin/lapcounter-status --touch-names 2>/dev/null)
     echo '  <windowRules>'
+    # lapcounter-status already opens its window full screen (pygame.FULLSCREEN),
+    # so ToggleFullscreen here would turn full screen back OFF and leave a title bar.
     echo '    <windowRule title="lapcounter-deck" serverDecoration="no">'
     echo "      <action name=\"MoveToOutput\" output=\"$touch_out\"/>"
-    echo '      <action name="ToggleFullscreen"/>'
     echo '    </windowRule>'
-    echo '    <windowRule identifier="chromium*">'
+    # Chromium --kiosk maps full screen, possibly at the touchscreen's size.
+    # Leave full screen, move it to the main monitor, then make it full screen
+    # again there, so it fills that monitor (labwc centres a full-screen window
+    # that kept the smaller screen's size, which looked like a white box).
+    # SetFullscreen only exists in very new labwc, so ToggleFullscreen is used.
+    echo '    <windowRule identifier="chromium*" serverDecoration="no">'
+    echo '      <action name="ToggleFullscreen"/>'
     echo "      <action name=\"MoveToOutput\" output=\"$main_out\"/>"
+    echo '      <action name="ToggleFullscreen"/>'
     echo '    </windowRule>'
     echo '  </windowRules>'
     echo '</labwc_config>'
@@ -1872,6 +1949,8 @@ EOF
 # Waits for the app, opens it full screen (keyboard and mouse work), and starts
 # over if the app goes away and comes back. Exiting ends labwc; systemd
 # starts it again.
+# systemd's PATH has no /snap/bin, where Ubuntu's chromium snap lives.
+export PATH="/snap/bin:$PATH"
 url=$1
 browser=$(command -v chromium || command -v chromium-browser)
 up() { curl -fs -m 4 -o /dev/null "$url"; }
@@ -1927,6 +2006,7 @@ UtmpIdentifier=tty1
 UtmpMode=user
 Nice=10
 CPUWeight=20
+Environment=PATH=/snap/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 ExecStartPre=+${RD_CONFIG} ${TARGET_USER}
 ExecStart=/usr/bin/labwc -s "${RD_LAUNCHER} ${RD_URL}"
 Restart=always
