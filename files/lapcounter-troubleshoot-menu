@@ -1,0 +1,262 @@
+#!/usr/bin/env python3
+"""Troubleshooting desktop for the Race Director station (Ctrl+Alt+F2).
+
+Managed by RC Race HQ install.sh. A full-screen menu of big buttons on the main
+monitor, painted with pygame (already installed for the Stream Deck, so no
+extra desktop packages). The session script starts it again if it is closed.
+"""
+import os
+import shutil
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+
+APP_URL = "http://localhost/"
+# /settings/diagnostics exists once the Settings menu reorganisation is on the
+# Pi's app build; older builds have the same page at /admin.
+DIAG_PATHS = ("/settings/diagnostics", "/admin")
+HELPER = "/usr/local/sbin/lapcounter-troubleshoot-action"
+TITLE = "lapcounter-troubleshoot"
+FONT = "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"
+FONT_BOLD = "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
+
+BG = (18, 24, 38)
+TILE = (38, 52, 82)
+TILE_EDGE = (90, 120, 170)
+TILE_WARN = (110, 48, 40)
+TILE_BACK = (30, 90, 60)
+TEXT = (240, 242, 246)
+MUTED = (170, 180, 196)
+CONFIRM_BG = (60, 44, 20)
+
+# key, label, needs confirmation?
+BUTTONS = [
+    ("browser", "Web browser", False),
+    ("files", "Files", False),
+    ("terminal", "Terminal", False),
+    ("app", "Lap Counter", False),
+    ("diag", "Lap Counter\ndiagnostics", False),
+    ("restart", "Restart\nlap counter", True),
+    ("reboot", "Reboot", True),
+    ("poweroff", "Shut down", True),
+    ("race", "Back to\nrace screen", False),
+]
+CONFIRM_TEXT = {
+    "restart": "Restart the lap counter app?\nTiming pauses for a few seconds.",
+    "reboot": "Reboot this Pi?\nTiming stops until it is back up.",
+    "poweroff": "Shut down this Pi?\nTiming stops until it is switched on again.",
+}
+
+
+def browser():
+    for name in ("chromium", "chromium-browser"):
+        path = shutil.which(name)
+        if path:
+            return path
+    return None
+
+
+def page_exists(url):
+    try:
+        with urllib.request.urlopen(url, timeout=3) as resp:
+            return resp.status < 400
+    except urllib.error.HTTPError as err:
+        return err.code < 400
+    except Exception:
+        return False
+
+
+def diagnostics_url(exists=page_exists):
+    for path in DIAG_PATHS:
+        if exists(APP_URL.rstrip("/") + path):
+            return APP_URL.rstrip("/") + path
+    return APP_URL.rstrip("/") + DIAG_PATHS[-1]
+
+
+def open_page(url):
+    exe = browser()
+    if not exe:
+        return "No web browser is installed."
+    profile = os.path.join(os.path.expanduser("~"), ".config", "lapcounter-troubleshoot-chromium")
+    subprocess.Popen([exe, "--ozone-platform=wayland", "--no-first-run",
+                      "--disable-session-crashed-bubble", "--noerrdialogs",
+                      f"--user-data-dir={profile}", "--new-window", url],
+                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    return None
+
+
+def spawn(cmd, missing):
+    exe = shutil.which(cmd[0])
+    if not exe:
+        return missing
+    subprocess.Popen([exe] + cmd[1:], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    return None
+
+
+def helper(action):
+    try:
+        res = subprocess.run(["sudo", "-n", HELPER, action], capture_output=True, text=True, timeout=120)
+    except Exception as err:  # sudo missing or timed out
+        return f"Couldn't {action}: {err}"
+    if res.returncode != 0:
+        detail = (res.stderr or res.stdout).strip().splitlines()
+        return f"Couldn't {action}: {detail[-1] if detail else 'exit ' + str(res.returncode)}"
+    return None
+
+
+def run_action(key):
+    """Do what a button says. Returns a message to show, or None."""
+    if key == "browser":
+        return open_page(APP_URL)
+    if key == "app":
+        return open_page(APP_URL)
+    if key == "diag":
+        return open_page(diagnostics_url())
+    if key == "files":
+        return spawn(["pcmanfm", os.path.expanduser("~")], "The Files app (pcmanfm) isn't installed.")
+    if key == "terminal":
+        return spawn(["foot"], "The terminal (foot) isn't installed.")
+    if key == "restart":
+        err = helper("restart-app")
+        return err or "Lap counter restarted."
+    if key in ("reboot", "poweroff"):
+        return helper(key)
+    if key == "race":
+        return helper("race-screen")
+    return None
+
+
+def font(size, bold=False):
+    import pygame
+    path = FONT_BOLD if bold else FONT
+    try:
+        return pygame.font.Font(path, size)
+    except Exception:
+        return pygame.font.Font(None, size)
+
+
+def draw_text(screen, fnt, text, center, color=TEXT):
+    lines = text.split("\n")
+    height = sum(fnt.size(line)[1] for line in lines)
+    y = center[1] - height // 2
+    for line in lines:
+        surf = fnt.render(line, True, color)
+        screen.blit(surf, surf.get_rect(center=(center[0], y + surf.get_height() // 2)))
+        y += surf.get_height()
+
+
+def layout(width, height):
+    top = int(height * 0.13)
+    bottom = int(height * 0.86)
+    cols, rows = 3, 3
+    gap = max(8, width // 80)
+    tw = (width - gap * (cols + 1)) // cols
+    th = (bottom - top - gap * (rows + 1)) // rows
+    rects = []
+    for i in range(len(BUTTONS)):
+        r, c = divmod(i, cols)
+        rects.append((gap + c * (tw + gap), top + gap + r * (th + gap), tw, th))
+    return rects
+
+
+def main():
+    os.environ.setdefault("SDL_VIDEODRIVER", "wayland")
+    import pygame
+
+    pygame.display.init()
+    pygame.font.init()
+    pygame.display.set_caption(TITLE)
+    screen = pygame.display.set_mode((0, 0), pygame.FULLSCREEN | pygame.NOFRAME)
+    width, height = screen.get_size()
+    rects = [pygame.Rect(r) for r in layout(width, height)]
+    title_font = font(max(22, height // 16), bold=True)
+    tile_font = font(max(18, height // 22), bold=True)
+    small_font = font(max(14, height // 34))
+    clock = pygame.time.Clock()
+
+    pending = None          # action waiting for confirmation
+    message = ""
+    message_until = 0.0
+    yes_rect = no_rect = None
+
+    while True:
+        now = time.monotonic()
+        for event in pygame.event.get():
+            if event.type == pygame.QUIT:
+                return 0
+            if event.type == pygame.KEYDOWN and event.key == pygame.K_ESCAPE and pending:
+                pending = None
+                continue
+            if event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
+                pos = event.pos
+                if pending:
+                    if yes_rect and yes_rect.collidepoint(pos):
+                        key, pending = pending, None
+                        pygame.display.set_caption(TITLE)
+                        message = "Working..."
+                        draw(screen, width, height, rects, title_font, tile_font, small_font,
+                             None, message, None)
+                        pygame.display.flip()
+                        message = run_action(key) or ""
+                        message_until = time.monotonic() + 8
+                    elif no_rect and no_rect.collidepoint(pos):
+                        pending = None
+                    continue
+                for (key, _label, confirm), rect in zip(BUTTONS, rects):
+                    if rect.collidepoint(pos):
+                        if confirm:
+                            pending = key
+                        else:
+                            message = run_action(key) or ""
+                            message_until = time.monotonic() + 8
+                        break
+        if message and time.monotonic() > message_until:
+            message = ""
+        yes_rect, no_rect = draw(screen, width, height, rects, title_font, tile_font, small_font,
+                                 pending, message, (yes_rect, no_rect))
+        pygame.display.flip()
+        clock.tick(15)
+        del now
+
+
+def draw(screen, width, height, rects, title_font, tile_font, small_font, pending, message, confirm_rects):
+    screen.fill(BG)
+    draw_text(screen, title_font, "Troubleshooting", (width // 2, int(height * 0.065)), TEXT)
+    for (key, label, _confirm), rect in zip(BUTTONS, rects):
+        colour = TILE_BACK if key == "race" else TILE_WARN if key in ("reboot", "poweroff") else TILE
+        pygame_rect = rect
+        import pygame
+        pygame.draw.rect(screen, colour, pygame_rect, border_radius=14)
+        pygame.draw.rect(screen, TILE_EDGE, pygame_rect, width=2, border_radius=14)
+        draw_text(screen, tile_font, label, pygame_rect.center)
+    footer = "Ctrl+Alt+F1: back to the race screen      Ctrl+Alt+F3: text terminal"
+    draw_text(screen, small_font, footer, (width // 2, int(height * 0.895)), MUTED)
+    if message:
+        draw_text(screen, small_font, message, (width // 2, int(height * 0.955)), TEXT)
+
+    yes_rect = no_rect = None
+    if pending:
+        import pygame
+        # Dim the menu so pieces of the button labels behind the box don't
+        # show beside it (most noticeable on an 800x480 screen).
+        shade = pygame.Surface((width, height), pygame.SRCALPHA)
+        shade.fill((0, 0, 0, 170))
+        screen.blit(shade, (0, 0))
+        box = pygame.Rect(int(width * 0.15), int(height * 0.25), int(width * 0.70), int(height * 0.50))
+        pygame.draw.rect(screen, CONFIRM_BG, box, border_radius=18)
+        pygame.draw.rect(screen, TILE_EDGE, box, width=3, border_radius=18)
+        draw_text(screen, tile_font, CONFIRM_TEXT[pending], (box.centerx, box.top + box.height // 3))
+        bw, bh = int(box.width * 0.36), int(box.height * 0.30)
+        yes_rect = pygame.Rect(box.left + int(box.width * 0.08), box.bottom - bh - int(box.height * 0.1), bw, bh)
+        no_rect = pygame.Rect(box.right - bw - int(box.width * 0.08), box.bottom - bh - int(box.height * 0.1), bw, bh)
+        pygame.draw.rect(screen, TILE_WARN, yes_rect, border_radius=12)
+        pygame.draw.rect(screen, TILE, no_rect, border_radius=12)
+        draw_text(screen, tile_font, "Yes", yes_rect.center)
+        draw_text(screen, tile_font, "Cancel", no_rect.center)
+    return yes_rect, no_rect
+
+
+if __name__ == "__main__":
+    sys.exit(main() or 0)

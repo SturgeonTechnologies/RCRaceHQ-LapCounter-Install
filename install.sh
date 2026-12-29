@@ -70,6 +70,16 @@
 #                        (default: DSI-1 if a DSI panel is connected, else the
 #                        smaller of the two HDMI screens). The main monitor
 #                        gets the other HDMI.
+#   --no-troubleshoot-desktop
+#                        With --rd-station: don't put the troubleshooting
+#                        desktop on Ctrl+Alt+F2. By default an --rd-station Pi
+#                        gets it: big buttons for a web browser, files, a
+#                        terminal, the lap counter and its diagnostics,
+#                        restarting the app, reboot, shut down and back to the
+#                        race screen. Ctrl+Alt+F1 returns to the race screen,
+#                        Ctrl+Alt+F3 is a text terminal. Saved, so re-runs and
+#                        nightly updates keep it off; --troubleshoot-desktop
+#                        turns it back on.
 #
 # TV display Pi (a second Pi on a TV's HDMI, showing the race all day):
 #   --display            Make THIS Pi a TV display instead of a lap counter: it
@@ -211,6 +221,8 @@ LCD_ROTATE=270
 TV=""                 # "" = leave as is (on for a new install), on, off
 RD_STATION=""         # "" = leave as is (off for a new install), on, off (--rd-station)
 RD_TOUCH_OUTPUT=""    # "" = auto-detect when the session starts
+TROUBLESHOOT_DESKTOP=""  # "" = saved choice, else on (default with --rd-station), off
+TROUBLESHOOT_SET=0
 DISPLAY_MODE=0        # 1 = set this Pi up as a TV display (--display)
 TV_HOST=""            # display: lap counter to show ("" = AP_ADDRESS)
 IGNORE_LICENSE_UPDATES=0
@@ -338,6 +350,8 @@ parse_args() {
             --rd-station)  RD_STATION=on ;;
             --no-rd-station) RD_STATION=off ;;
             --rd-touch-output) RD_TOUCH_OUTPUT=${2:?--rd-touch-output needs an output name (DSI-1, HDMI-A-2, ...)}; RD_STATION=on; shift ;;
+            --troubleshoot-desktop) TROUBLESHOOT_DESKTOP=on; TROUBLESHOOT_SET=1 ;;
+            --no-troubleshoot-desktop) TROUBLESHOOT_DESKTOP=off; TROUBLESHOOT_SET=1 ;;
             --dev)         set_api_url_choice --dev "$RCRACEHQ_API_URL_DEV" ;;
             --prod)        set_api_url_choice --prod "$RCRACEHQ_API_URL_PROD" ;;
             --api-url)     set_api_url_choice --api-url "${2:?--api-url needs an https:// URL}"; shift ;;
@@ -463,6 +477,16 @@ load_saved_options() {
         [[ -n $RD_TOUCH_OUTPUT ]] || RD_TOUCH_OUTPUT=$(state_value "$STATE_FILE" RD_TOUCH_OUTPUT)
     fi
     [[ $RD_STATION == on ]] && WITH_SCREEN=1
+    # Troubleshooting desktop on tty2: on by default with --rd-station, and a
+    # saved "off" stays off on re-runs and nightly updates.
+    if [[ -z $TROUBLESHOOT_DESKTOP ]]; then
+        TROUBLESHOOT_DESKTOP=$(state_value "$STATE_FILE" TROUBLESHOOT_DESKTOP)
+        [[ $TROUBLESHOOT_DESKTOP == off ]] || TROUBLESHOOT_DESKTOP=on
+    fi
+    if [[ $TROUBLESHOOT_SET -eq 1 && $TROUBLESHOOT_DESKTOP == on && $RD_STATION != on ]]; then
+        die "--troubleshoot-desktop needs --rd-station (the race director station)."
+    fi
+    [[ $RD_STATION == on ]] || TROUBLESHOOT_DESKTOP=off
 
     # "current": the build this Pi runs now (latest on a Pi with none yet).
     if [[ $TAG == current ]]; then
@@ -2212,6 +2236,176 @@ EOF
     ok "Race Director station: main monitor -> ${RD_URL} (Chromium), touchscreen -> Stream Deck"
 }
 
+# ════════════════════════════════════════════════════════════════════════════
+#  Troubleshooting desktop (--rd-station, Ctrl+Alt+F2)
+# ════════════════════════════════════════════════════════════════════════════
+#
+# A simple desktop on tty2 for someone who isn't technical: big buttons for a
+# web browser, files, a terminal, the lap counter app and its diagnostics,
+# restarting the app, rebooting, shutting down and going back to the race
+# screen. It is a second labwc on tty2 with its own config directory and its
+# own XDG_RUNTIME_DIR, so its Wayland socket never takes wayland-0, which
+# lapcounter-status connects to. Both compositors share seat0 through logind;
+# only the VT on screen owns the displays, so Ctrl+Alt+F1 / F2 swap which one
+# is shown. On by default with --rd-station; --no-troubleshoot-desktop turns it
+# off (saved, so re-runs and nightly updates keep the choice).
+
+readonly TS_UNIT=/etc/systemd/system/lapcounter-troubleshoot.service
+readonly TS_START=/usr/local/sbin/lapcounter-troubleshoot-start
+readonly TS_SESSION=/usr/local/sbin/lapcounter-troubleshoot-session
+readonly TS_MENU=/usr/local/sbin/lapcounter-troubleshoot-menu
+readonly TS_ACTION=/usr/local/sbin/lapcounter-troubleshoot-action
+readonly TS_CONF_DIR=/etc/lapcounter-troubleshoot/labwc
+readonly TS_PAM=/etc/pam.d/lapcounter-troubleshoot
+readonly TS_SUDOERS=/etc/sudoers.d/lapcounter-troubleshoot
+TS_WARNING=""         # set when the optional desktop couldn't be set up
+
+remove_troubleshoot_desktop() {
+    [[ -f $TS_UNIT || -f $TS_MENU ]] || return 0
+    systemctl disable --now --quiet lapcounter-troubleshoot.service 2>/dev/null || true
+    rm -f "$TS_UNIT" "$TS_START" "$TS_SESSION" "$TS_MENU" "$TS_ACTION" "$TS_PAM" "$TS_SUDOERS"
+    rm -rf /etc/lapcounter-troubleshoot
+    systemctl daemon-reload || true
+    systemctl enable --quiet getty@tty2.service 2>/dev/null || true
+    systemctl start --no-block getty@tty2.service 2>/dev/null || true
+    info "Troubleshooting desktop turned off. Ctrl+Alt+F2 is a text login again. Its packages are left installed."
+}
+
+setup_troubleshoot_desktop() {
+    if [[ $RD_STATION != on || $TROUBLESHOOT_DESKTOP != on ]]; then
+        remove_troubleshoot_desktop
+        return 0
+    fi
+    if ! setup_troubleshoot_desktop_files; then
+        TS_WARNING="The troubleshooting desktop (Ctrl+Alt+F2) couldn't be set up; the race director screen is unaffected. See $LOG_FILE."
+        warn "$TS_WARNING"
+        systemctl enable --quiet getty@tty2.service 2>/dev/null || true
+    fi
+    return 0
+}
+
+setup_troubleshoot_desktop_files() {
+    local changed=0 f tmp
+
+    apt_update || return 1
+    # pcmanfm: Files. foot: terminal. Both small; no desktop environment.
+    apt_install --no-install-recommends pcmanfm foot || return 1
+    command -v labwc >/dev/null 2>&1 || apt_install labwc || return 1
+
+    local -a ts_files=(
+        "lapcounter-troubleshoot-session:$TS_SESSION"
+        "lapcounter-troubleshoot-menu:$TS_MENU"
+        "lapcounter-troubleshoot-action:$TS_ACTION"
+    )
+    local dest
+    for f in "${ts_files[@]}"; do
+        dest=${f#*:}
+        tmp=$(mktemp)
+        fetch_repo_file "files/${f%%:*}" "$tmp" || { rm -f "$tmp"; return 1; }
+        install -o root -g root -m 0755 "$tmp" "$dest" || { rm -f "$tmp"; return 1; }
+        rm -f "$tmp"
+    done
+
+    # Its own labwc config: never the race director's ~/.config/labwc/rc.xml,
+    # which pins the touchscreen. Windows here get normal title bars so they
+    # can be closed; the menu itself has none.
+    write_file "$TS_CONF_DIR/rc.xml" 0644 <<'EOF' && changed=1 || true
+<?xml version="1.0"?>
+<!-- Managed by RC Race HQ install.sh (troubleshooting desktop on tty2). -->
+<labwc_config>
+  <windowRules>
+    <windowRule title="lapcounter-troubleshoot" serverDecoration="no"/>
+  </windowRules>
+</labwc_config>
+EOF
+
+    # Separate runtime dir: labwc then creates its socket at
+    # /run/user/<uid>/lapcounter-troubleshoot/wayland-0 instead of
+    # /run/user/<uid>/wayland-0, which the Stream Deck window uses.
+    write_file "$TS_START" 0755 <<'EOF' && changed=1 || true
+#!/bin/bash
+# Managed by RC Race HQ install.sh (troubleshooting desktop on tty2).
+set -u
+base=/run/user/$(id -u)
+for _ in $(seq 1 60); do
+    [[ -d $base ]] && break
+    sleep 1
+done
+export XDG_RUNTIME_DIR="$base/lapcounter-troubleshoot"
+mkdir -p "$XDG_RUNTIME_DIR" && chmod 0700 "$XDG_RUNTIME_DIR"
+unset WAYLAND_DISPLAY DISPLAY
+export XDG_SESSION_TYPE=wayland
+export XDG_CURRENT_DESKTOP=labwc
+exec /usr/bin/labwc -C /etc/lapcounter-troubleshoot/labwc -s /usr/local/sbin/lapcounter-troubleshoot-session
+EOF
+
+    write_file "$TS_PAM" 0644 <<'EOF' && changed=1 || true
+# Managed by RC Race HQ install.sh (troubleshooting desktop on tty2).
+auth     required pam_unix.so nullok
+account  required pam_unix.so
+session  required pam_unix.so
+session  required pam_systemd.so
+EOF
+
+    # Only the four fixed actions, only for the Pi user, no password.
+    local sudoers_tmp
+    sudoers_tmp=$(mktemp)
+    cat >"$sudoers_tmp" <<EOF
+# Managed by RC Race HQ install.sh (troubleshooting desktop on tty2).
+${TARGET_USER} ALL=(root) NOPASSWD: ${TS_ACTION} restart-app, ${TS_ACTION} reboot, ${TS_ACTION} poweroff, ${TS_ACTION} race-screen
+EOF
+    chmod 0440 "$sudoers_tmp"
+    if ! visudo -cf "$sudoers_tmp" >/dev/null 2>&1; then
+        rm -f "$sudoers_tmp"
+        return 1
+    fi
+    if ! cmp -s "$sudoers_tmp" "$TS_SUDOERS"; then
+        install -o root -g root -m 0440 "$sudoers_tmp" "$TS_SUDOERS" || { rm -f "$sudoers_tmp"; return 1; }
+        changed=1
+    fi
+    rm -f "$sudoers_tmp"
+
+    write_file "$TS_UNIT" 0644 <<EOF && changed=1 || true
+# Managed by RC Race HQ install.sh (troubleshooting desktop on tty2).
+[Unit]
+Description=RC Race HQ troubleshooting desktop (labwc on tty2, Ctrl+Alt+F2)
+After=systemd-user-sessions.service plymouth-quit-wait.service lapcounter-rd.service
+Conflicts=getty@tty2.service
+
+[Service]
+User=${TARGET_USER}
+PAMName=lapcounter-troubleshoot
+TTYPath=/dev/tty2
+TTYReset=yes
+TTYVHangup=yes
+TTYVTDisallocate=yes
+StandardInput=tty-fail
+StandardOutput=journal
+StandardError=journal
+UtmpIdentifier=tty2
+UtmpMode=user
+Nice=15
+CPUWeight=10
+Environment=PATH=/snap/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+ExecStart=${TS_START}
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+    systemctl daemon-reload || return 1
+    systemctl disable --quiet getty@tty2.service 2>/dev/null || true
+    systemctl stop --no-block getty@tty2.service 2>/dev/null || true
+    systemctl enable --quiet lapcounter-troubleshoot.service || return 1
+    if [[ $changed -eq 1 ]] || ! systemctl is-active --quiet lapcounter-troubleshoot.service; then
+        # Don't wait on the display; a failure here must not fail the install.
+        systemctl restart --no-block lapcounter-troubleshoot.service || return 1
+    fi
+    ok "Troubleshooting desktop on Ctrl+Alt+F2 (Ctrl+Alt+F1 returns to the race screen)"
+}
+
 setup_decoder_control() {
     # The app runs in containers; this host service starts and stops the SDR to
     # match Settings -> Decoder. Keep OpenStint installed so ticking SDR works
@@ -2302,6 +2496,7 @@ COUNTRY=${AP_COUNTRY}
 SCREEN=$([[ $WITH_SCREEN -eq 1 ]] && echo on || echo off)
 RD_STATION=${RD_STATION}
 RD_TOUCH_OUTPUT=${RD_TOUCH_OUTPUT}
+TROUBLESHOOT_DESKTOP=${TROUBLESHOOT_DESKTOP}
 USER=${TARGET_USER}
 INSTALL_REF=${INSTALL_REF}
 LCD=${lcd_state}
@@ -2328,6 +2523,15 @@ print_summary() {
     if [[ $RD_STATION == on ]]; then
         printf '  RD station:   main HDMI monitor shows %s (keyboard + mouse); the touchscreen is the Stream Deck\n' "$RD_URL"
         printf '                Logs: journalctl -u lapcounter-rd -u lapcounter-status -f\n'
+        if [[ $TROUBLESHOOT_DESKTOP == on ]]; then
+            printf '  Troubleshoot: Ctrl+Alt+F2 opens the troubleshooting desktop (big buttons); Ctrl+Alt+F1 goes back to the race screen\n'
+            printf '                Ctrl+Alt+F3 is a text terminal. Turn the desktop off with --no-troubleshoot-desktop\n'
+        else
+            printf '  Troubleshoot: desktop off (--no-troubleshoot-desktop); Ctrl+Alt+F2 and F3 are text logins\n'
+        fi
+    fi
+    if [[ -n $TS_WARNING ]]; then
+        printf '  %s! %s%s\n' "$C_YELLOW" "$TS_WARNING" "$C_OFF"
     fi
     printf '  RC Race HQ:   %s  (%s)\n' "$(api_env_name "$RCRACEHQ_API_URL")" "$RCRACEHQ_API_URL"
     if [[ $API_URL_SWITCHED -eq 1 ]]; then
@@ -2605,6 +2809,7 @@ main() {
     setup_lcd
     setup_rd_station
     setup_status_screen
+    setup_troubleshoot_desktop
 
     step "Check"
     if check_result; then
