@@ -59,6 +59,9 @@ curl -fsSL https://raw.githubusercontent.com/SturgeonTechnologies/RCRaceHQ-LapCo
 | `--display` | — | Set up **this** Pi as a [TV display](#tv-displays) instead of a lap counter. |
 | `--tv-host HOST` | `10.77.0.1` | With `--display`: the lap counter to show. The default is the lap counter's address on its own event Wi-Fi. |
 | `--ignore-license-updates` | off | On a lap counter with a [standalone license](#standalone-license), install a build released after the license's updates ended. Normally the installer keeps the build you have instead. |
+| `--dev` | production | Point this Pi at the dev RC Race HQ (`https://www-dev.rcracehq.com/api`) instead of production (`https://www.rcracehq.com/api`). Saved in `/etc/lapcounter-install.conf`, so later runs without `--dev` or `--prod` keep dev, including a nightly auto-update cron and [remote updates](#remote-updates-aws-systems-manager). See [Dev RC Race HQ](#dev-rc-race-hq). |
+| `--prod` | production | Point this Pi back at production RC Race HQ. Also saved. |
+| `--api-url URL` | production | Point this Pi at another RC Race HQ API base URL (`https://...`). Also saved. |
 
 **Freshly imaged Pi?** It usually runs its automatic updates in the first
 10-15 minutes after booting. The installer checks for that first and stops
@@ -278,6 +281,30 @@ line is also GPIO17, so it can't share a Pi with this LCD.
 
 To add another screen later: add a model to `lcd_profile()` in `install.sh`
 (overlay name, pinned URL, sha256).
+
+## Dev RC Race HQ
+
+To test a lap counter against the dev site (`https://www-dev.rcracehq.com`):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/SturgeonTechnologies/RCRaceHQ-LapCounter-Install/main/install.sh   | sudo bash -s -- --no-ap --rd-station --dev
+```
+
+The installer writes the dev API URL into `/opt/lapcounter/compose.yaml` and
+saves the choice in `/etc/lapcounter-install.conf` (`RCRACEHQ_API_URL=...`).
+Re-running the installer without `--dev`, `--prod` or `--api-url` keeps the
+saved choice, so updates (by hand, a nightly cron, or Systems Manager) don't
+put the Pi back on production. `--prod` switches back. Check with:
+
+```bash
+grep RCRACEHQ_API_URL /opt/lapcounter/compose.yaml /etc/lapcounter-install.conf
+```
+
+The summary at the end of each run shows which RC Race HQ the Pi points at
+(`RC Race HQ:   dev  (...)`). After switching, link the Pi again
+(**Settings → Link**): pairing and certificates belong to one environment.
+A Pi that was pointed at dev by editing `compose.yaml` by hand before this
+option existed keeps that URL on its next run, and it is saved from then on.
 
 ## Remote updates (AWS Systems Manager)
 

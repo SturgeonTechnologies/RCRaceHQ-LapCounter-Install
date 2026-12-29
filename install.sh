@@ -93,6 +93,18 @@
 #   --force              With --unattended: update even while a heat is on track.
 #   -h, --help           Show this help.
 #
+# RC Race HQ environment (which RC Race HQ the Pi links and syncs with):
+#   --dev                Use the dev RC Race HQ (https://www-dev.rcracehq.com/api)
+#                        instead of production. Saved on the Pi, so later runs
+#                        without --dev or --prod, including nightly auto-updates
+#                        and remote updates, stay on dev.
+#   --prod               Use production RC Race HQ (https://www.rcracehq.com/api)
+#                        again. Also saved.
+#   --api-url URL        Use another RC Race HQ API base URL (https://...). Saved
+#                        like --dev / --prod.
+#                        After switching, link the Pi again (Settings -> Link):
+#                        pairing and certificates belong to one environment.
+#
 # Pass options through the pipe with "bash -s --":
 #   curl -fsSL .../install.sh | sudo bash -s -- --no-ap sha-1a2b3c4
 #   curl -fsSL .../install.sh | sudo bash -s -- --display
@@ -143,7 +155,9 @@ readonly APP_DIR="/opt/lapcounter"
 readonly APP_DATA_DIR="/var/lib/lapcounter"
 readonly APP_UID=10001
 readonly APP_PORT=8080
-readonly RCRACEHQ_API_URL="https://www.rcracehq.com/api"
+readonly RCRACEHQ_API_URL_PROD="https://www.rcracehq.com/api"
+readonly RCRACEHQ_API_URL_DEV="https://www-dev.rcracehq.com/api"
+RCRACEHQ_API_URL="$RCRACEHQ_API_URL_PROD"   # --dev / --prod / --api-url, else the saved one
 
 # ── Event Wi-Fi ──────────────────────────────────────────────────────────────
 readonly WIFI_IF="wlan0"
@@ -205,6 +219,10 @@ FORCE=0               # 1 = with --unattended, update even mid-heat
 # Which options were given on the command line (--unattended fills the rest
 # from this Pi's saved options instead of the defaults).
 AP_SET=0; SSID_SET=0; PASS_SET=0; COUNTRY_SET=0; SCREEN_SET=0
+API_URL_CHOICE=""     # --dev, --prod or --api-url: the URL asked for on this run
+API_URL_FLAG=""       # which of them was given
+API_URL_BEFORE=""     # what /opt/lapcounter/compose.yaml pointed at before this run
+API_URL_SWITCHED=0    # 1 = this run changed the RC Race HQ the Pi points at
 
 readonly LOG_FILE="/var/log/lapcounter-install.log"
 readonly STATE_FILE="/etc/lapcounter-install.conf"
@@ -320,6 +338,10 @@ parse_args() {
             --rd-station)  RD_STATION=on ;;
             --no-rd-station) RD_STATION=off ;;
             --rd-touch-output) RD_TOUCH_OUTPUT=${2:?--rd-touch-output needs an output name (DSI-1, HDMI-A-2, ...)}; RD_STATION=on; shift ;;
+            --dev)         set_api_url_choice --dev "$RCRACEHQ_API_URL_DEV" ;;
+            --prod)        set_api_url_choice --prod "$RCRACEHQ_API_URL_PROD" ;;
+            --api-url)     set_api_url_choice --api-url "${2:?--api-url needs an https:// URL}"; shift ;;
+            --api-url=*)   set_api_url_choice --api-url "${1#--api-url=}" ;;
             --display)     DISPLAY_MODE=1 ;;
             --tv-host)     TV_HOST=${2:?--tv-host needs a host or IP}; DISPLAY_MODE=1; shift ;;
             -*)            die "Unknown option: $1 (see --help)" ;;
@@ -356,7 +378,66 @@ parse_args() {
     [[ -z $TV_HOST || $TV_HOST =~ ^[A-Za-z0-9]([A-Za-z0-9.-]{0,252})(:[0-9]{1,5})?$ ]] \
         || die "--tv-host must be a host name or IP (optionally :port), like 10.77.0.1 or racepi.local"
 
+    if [[ -n $API_URL_CHOICE ]]; then
+        API_URL_CHOICE=${API_URL_CHOICE%/}
+        valid_api_url "$API_URL_CHOICE" \
+            || die "The RC Race HQ API URL must be an https:// URL like $RCRACEHQ_API_URL_DEV (got '$API_URL_CHOICE')"
+    fi
+
     load_saved_options
+    choose_api_url
+}
+
+# One RC Race HQ environment per run: --dev --prod together is a mistake.
+set_api_url_choice() {
+    [[ -z $API_URL_FLAG || $API_URL_CHOICE == "${2%/}" ]]         || die "$API_URL_FLAG and $1 both choose the RC Race HQ environment. Pick one."
+    API_URL_FLAG=$1
+    API_URL_CHOICE=$2
+}
+
+# An https:// URL with a host, optional :port and path; nothing that could
+# break the compose.yaml line it is written into.
+valid_api_url() {
+    [[ $1 =~ ^https://[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?(:[0-9]{1,5})?(/[A-Za-z0-9._~/-]*)?$ ]]
+}
+
+# The RC Race HQ API URL in the app's compose.yaml right now ("" if none).
+compose_api_url() {
+    local f="${APP_DIR}/compose.yaml"
+    [[ -r $f ]] || return 0
+    sed -nE 's/^[[:space:]]*RCRACEHQ_API_URL:[[:space:]]*"?([^"[:space:]]*)"?[[:space:]]*$/\1/p' "$f" | tail -1
+}
+
+api_env_name() {
+    case $1 in
+        "$RCRACEHQ_API_URL_PROD") echo prod ;;
+        "$RCRACEHQ_API_URL_DEV")  echo dev ;;
+        *)                        echo custom ;;
+    esac
+}
+
+# Which RC Race HQ this Pi talks to. An explicit --dev / --prod / --api-url
+# wins and is saved for later runs. Without one, keep what was saved, so a
+# plain re-run, the nightly auto-update or a remote update stays on dev.
+# A Pi switched by hand in compose.yaml before this was saved keeps that too.
+choose_api_url() {
+    local saved
+    API_URL_BEFORE=$(compose_api_url)
+    if [[ -n $API_URL_CHOICE ]]; then
+        RCRACEHQ_API_URL=$API_URL_CHOICE
+    else
+        saved=$(state_value "$STATE_FILE" RCRACEHQ_API_URL)
+        if [[ -n $saved ]] && valid_api_url "$saved"; then
+            RCRACEHQ_API_URL=$saved
+        elif [[ -n $API_URL_BEFORE && $API_URL_BEFORE != "$RCRACEHQ_API_URL_PROD" ]] \
+                && valid_api_url "$API_URL_BEFORE"; then
+            RCRACEHQ_API_URL=$API_URL_BEFORE
+            info "Keeping the RC Race HQ API URL already in ${APP_DIR}/compose.yaml: $API_URL_BEFORE"
+        fi
+    fi
+    if [[ -n $API_URL_BEFORE && $API_URL_BEFORE != "$RCRACEHQ_API_URL" ]]; then
+        API_URL_SWITCHED=1
+    fi
 }
 
 # Read a KEY=value line from one of our state files (never sourced).
@@ -2146,6 +2227,7 @@ USER=${TARGET_USER}
 INSTALL_REF=${INSTALL_REF}
 LCD=${lcd_state}
 TV=${TV}
+RCRACEHQ_API_URL=${RCRACEHQ_API_URL}
 EOF
     return $failed
 }
@@ -2167,6 +2249,12 @@ print_summary() {
     if [[ $RD_STATION == on ]]; then
         printf '  RD station:   main HDMI monitor shows %s (keyboard + mouse); the touchscreen is the Stream Deck\n' "$RD_URL"
         printf '                Logs: journalctl -u lapcounter-rd -u lapcounter-status -f\n'
+    fi
+    printf '  RC Race HQ:   %s  (%s)\n' "$(api_env_name "$RCRACEHQ_API_URL")" "$RCRACEHQ_API_URL"
+    if [[ $API_URL_SWITCHED -eq 1 ]]; then
+        printf '  %s! Switched from %s.%s Link this Pi again: open the app -> Settings -> Link.\n' \
+            "$C_BOLD$C_YELLOW" "$API_URL_BEFORE" "$C_OFF"
+        printf '                Pairing and certificates belong to one RC Race HQ environment.\n'
     fi
     printf '  Pair a club:  open the app -> Settings -> Link, enter the code from RC Race HQ\n'
     printf '  Learn a car:  openstint-learn <transponder number>\n'
