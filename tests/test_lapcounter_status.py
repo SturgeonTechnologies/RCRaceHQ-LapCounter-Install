@@ -248,7 +248,9 @@ def test_app_and_portal_down():
 
 
 def test_wifi_off_and_down():
-    assert "event Wi-Fi off" in text(healthy(wifi_on=False))
+    off = text(healthy(wifi_on=False))
+    assert "Wi-Fi" not in off
+    assert "Wired  192.168.1.20" in off
     st = healthy(wifi_up=False)
     assert "DOWN" in text(st)
     assert "Event Wi-Fi is down" in ls.problems(st)
@@ -765,13 +767,14 @@ def test_wifi_hidden_without_wlan(tmp_path, monkeypatch):
     assert "Event Wi-Fi is down" not in ls.problems(healthy(wifi_up=False))
     (net / "wlan0").mkdir()
     assert ls.wifi_hardware_present() is True
-    assert "event Wi-Fi off" in text(st)
+    assert "Wi-Fi" not in text(st)
+    assert "RC Race Event" in text(healthy())
     assert any("RC Race Event" in t for t, _ in ls.status_strip(healthy()))
     assert "Event Wi-Fi is down" in ls.problems(healthy(wifi_up=False))
 
 
 def test_wifi_hidden_dashboard_differs_only_in_network_card(monkeypatch):
-    shown = ls.draw_screen(healthy(wifi_on=False), now=0)
+    shown = ls.draw_screen(healthy(wifi_on=True), now=0)
     monkeypatch.setattr(ls, "wifi_hardware_present", lambda: False)
     hidden = ls.draw_screen(healthy(wifi_on=False), now=0)
     assert shown.tobytes() != hidden.tobytes()
@@ -779,6 +782,28 @@ def test_wifi_hidden_dashboard_differs_only_in_network_card(monkeypatch):
     from PIL import ImageChops
     diff = ImageChops.difference(shown, hidden).getbbox()
     assert diff is not None and diff[0] >= 8 and diff[2] <= 236 and diff[1] >= 110 and diff[3] <= 182
+
+
+def test_no_ap_status_hides_event_wifi(tmp_path, monkeypatch):
+    pytest.importorskip("PIL")
+    conf = tmp_path / "lapcounter-install.conf"
+    conf.write_text("EVENT_WIFI=off" + chr(10) + "SSID=RC Race Event" + chr(10))
+    real = ls.install_state
+    monkeypatch.setattr(ls, "install_state", lambda: real(str(conf)))
+    collected = ls.collect()
+    assert collected.wifi_on is False
+    off = healthy(wifi_on=collected.wifi_on, wifi_up=False)
+    assert "Wi-Fi" not in text(off)
+    assert "RC Race Event" not in text(off)
+    assert not any("Wi-Fi" in t for t, _ in ls.status_strip(off))
+    assert "Event Wi-Fi is down" not in ls.problems(off)
+    # Same picture as a Pi without Wi-Fi hardware, including the touchscreen tabs.
+    touch = ls.TouchUI()
+    dashboard = ls.draw_screen(off, now=0).tobytes()
+    touchscreen = ls.draw_touch(off, touch, 480, 320, now=0).tobytes()
+    monkeypatch.setattr(ls, "wifi_hardware_present", lambda: False)
+    assert dashboard == ls.draw_screen(off, now=0).tobytes()
+    assert touchscreen == ls.draw_touch(off, touch, 480, 320, now=0).tobytes()
 
 
 # Passes

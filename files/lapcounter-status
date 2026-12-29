@@ -345,16 +345,13 @@ def render(st: State, width: int = 40) -> list[str]:
         lines.append("Wired  cable in, no address")
     else:
         lines.append("Wired  OFFLINE (no cable)")
-    if wifi_hardware_present():
-        if st.wifi_on:
-            ssid = st.ssid or "event Wi-Fi"
-            lines.append(f"Wi-Fi  {ssid}")
-            if st.wifi_up:
-                lines.append(f"       {RACE_NAME}  {st.wifi_clients} joined")
-            else:
-                lines.append("       DOWN")
+    if st.wifi_on and wifi_hardware_present():
+        ssid = st.ssid or "event Wi-Fi"
+        lines.append(f"Wi-Fi  {ssid}")
+        if st.wifi_up:
+            lines.append(f"       {RACE_NAME}  {st.wifi_clients} joined")
         else:
-            lines.append("Wi-Fi  event Wi-Fi off")
+            lines.append("       DOWN")
     lines.append("")
     lines.extend(race_lines(st.race))
     lines.append("")
@@ -514,16 +511,12 @@ def draw_screen(st: State, now: float | None = None):
         d.text((38, 74), "OFFLINE", font=big, fill=BAD)
         d.text((38, 96), "cable in, no address" if st.wired_link else "no cable",
                font=small, fill=DIM)
-    if wifi_hardware_present():
-        if st.wifi_on:
-            _dot(d, 20, 127, OKC if st.wifi_up else BAD)
-            d.text((38, 121), _fit(d, st.ssid or "Event Wi-Fi", _font(15, bold=True), 190),
-                   font=_font(15, bold=True), fill=TEXT)
-            sub = f"{RACE_NAME} · {st.wifi_clients} joined" if st.wifi_up else "Wi-Fi DOWN"
-            d.text((38, 142), sub, font=small, fill=DIM if st.wifi_up else BAD)
-        else:
-            _dot(d, 20, 127, DIM)
-            d.text((38, 121), "Event Wi-Fi off", font=_font(15), fill=DIM)
+    if st.wifi_on and wifi_hardware_present():
+        _dot(d, 20, 127, OKC if st.wifi_up else BAD)
+        d.text((38, 121), _fit(d, st.ssid or "Event Wi-Fi", _font(15, bold=True), 190),
+               font=_font(15, bold=True), fill=TEXT)
+        sub = f"{RACE_NAME} · {st.wifi_clients} joined" if st.wifi_up else "Wi-Fi DOWN"
+        d.text((38, 142), sub, font=small, fill=DIM if st.wifi_up else BAD)
 
     # Race card.
     _card(d, (244, 52, 472, 182), "RACE")
@@ -655,6 +648,9 @@ def draw_qr(img, d, cx: int, cy: int, size: int, st: State, k: float) -> None:
             font = _font(int(18 * k))
             d.text((cx, y + qr.height + int(10 * k)), _fit(d, title, font, max(qr.width + int(60 * k), 100)),
                    font=font, fill=DIM, anchor="ma")
+        return
+    if not st.wifi_on:
+        d.text((cx, y - int(10 * k)), "Scan to check in", font=bold, fill=TEXT, anchor="md")
         return
     d.text((cx, y - int(10 * k)), f"1. Join {st.ssid or 'the event Wi-Fi'}",
            font=bold, fill=TEXT, anchor="md")
