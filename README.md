@@ -419,6 +419,7 @@ Parts list, loop wiring and an ASCII schematic: [docs/hardware.md](docs/hardware
 | `install.sh` | The installer |
 | `files/race-portal` | Port 80 captive portal / proxy to the app (installed to `/usr/local/sbin`) |
 | `files/openstint-learn` | Transponder learning helper (installed to `/usr/local/bin`) |
+| `files/lapcounter-decoder-control` | Starts or stops `openstint.service` to match Settings → Decoder (SDR, MyLaps, or both) |
 | `files/lapcounter-status` | Console / LCD status screen (installed to `/usr/local/sbin`) |
 | `files/lapcounter-ssm-register` | Registers the Pi with AWS Systems Manager ([Remote updates](#remote-updates-aws-systems-manager)) |
 | `.github/workflows/update-lapcounter.yml` | Re-runs the installer on the Pis through Systems Manager after a merge, or by hand |
