@@ -1505,6 +1505,7 @@ services:
       OPENSTINT_RC4_DIR: "${RC4_DIR}"
       # Settings -> Link pairs this Pi with a track in RC Race HQ.
       RCRACEHQ_API_URL: "${RCRACEHQ_API_URL}"
+      LAPCOUNTER_AP: "$([[ $WITH_AP -eq 1 ]] && echo on || echo off)"
     group_add: ["${rc4_gid}"]
     volumes:
       - ${APP_DATA_DIR}:${APP_DATA_DIR}
