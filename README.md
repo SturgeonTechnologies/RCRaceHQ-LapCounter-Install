@@ -224,6 +224,9 @@ curl -fsSL https://raw.githubusercontent.com/SturgeonTechnologies/RCRaceHQ-LapCo
   or pygame is installed, and the status screen stays on the console (tty1).
   `--no-rd-station` removes the station's services and files again (packages
   stay) and gives tty1 back to the status screen.
+- If the touchscreen display session isn't up yet, the installer still finishes
+  and shows a warning in its summary. The touchscreen status screen starts in
+  the background when the display session is ready.
 - Logs: `journalctl -u lapcounter-rd -u lapcounter-status -f`.
   `--rd-station` can't be combined with `--display` or `--no-screen`.
 

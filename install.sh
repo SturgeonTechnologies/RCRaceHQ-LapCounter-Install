@@ -1801,7 +1801,8 @@ setup_status_screen() {
         # Wayland socket below would always time out (exit 124).
         protect_home=no
         unit_head="After=network-online.target openstint.service race-portal.service ${RD_UNIT##*/}
-BindsTo=${RD_UNIT##*/}"
+BindsTo=${RD_UNIT##*/}
+StartLimitIntervalSec=0"
         unit_env="Environment=STATUS_BACKEND=window
 Environment=STATUS_DECK=on
 Environment=STATUS_TOUCH=on
@@ -1811,7 +1812,8 @@ Environment=XDG_RUNTIME_DIR=/run/user/${uid}
 Environment=WAYLAND_DISPLAY=wayland-0
 CPUWeight=50
 Nice=5
-ExecStartPre=/usr/bin/timeout 60 /bin/sh -c 'until [ -S /run/user/${uid}/wayland-0 ]; do sleep 1; done'"
+TimeoutStartSec=infinity
+ExecStartPre=/bin/sh -c 'until [ -S /run/user/${uid}/wayland-0 ]; do sleep 1; done'"
         unit_tty="StandardInput=null
 StandardOutput=journal
 StandardError=journal"
@@ -1855,13 +1857,47 @@ RestrictAddressFamilies=AF_INET AF_UNIX AF_NETLINK
 WantedBy=multi-user.target
 EOF
     systemctl daemon-reload
-    systemctl enable --quiet lapcounter-status.service
-    systemctl restart lapcounter-status.service
-    if [[ $RD_STATION == on ]]; then
+    # The status screen is optional and may still be waiting for the display
+    # session. Enable it for boot and start it in the background; never fail
+    # or hold up the install (or a nightly update) because of it.
+    STATUS_SCREEN_START_FAILED=0
+    if ! systemctl enable --quiet lapcounter-status.service; then
+        STATUS_SCREEN_START_FAILED=1
+    fi
+    if ! systemctl --no-block restart lapcounter-status.service; then
+        STATUS_SCREEN_START_FAILED=1
+    fi
+    local screen_warning
+    screen_warning=$(status_screen_warning)
+    if [[ -n $screen_warning ]]; then
+        warn "$screen_warning"
+    elif [[ $RD_STATION == on ]]; then
         ok "Touchscreen Stream Deck (Race tab) on the touchscreen"
     else
         ok "Status screen on the console (tty1)"
     fi
+}
+
+STATUS_SCREEN_START_FAILED=0
+status_screen_warning() {
+    [[ $WITH_SCREEN -eq 1 ]] || return 0
+    local uid="" pending=0
+    if [[ $STATUS_SCREEN_START_FAILED -eq 1 ]]; then
+        pending=1
+    elif [[ $RD_STATION == on ]]; then
+        uid=$(id -u "$TARGET_USER" 2>/dev/null) || uid=""
+        if [[ -z $uid || ! -S /run/user/$uid/wayland-0 ]]; then
+            pending=1
+        fi
+    fi
+    if [[ $pending -eq 1 ]]; then
+        if [[ $RD_STATION == on ]]; then
+            echo "Status screen didn't start yet; it will start automatically when the display session is up, or after a reboot. Logs: journalctl -u lapcounter-rd -u lapcounter-status -n 40"
+        else
+            echo "Status screen didn't start yet; it will try again after a reboot. Logs: journalctl -u lapcounter-status -n 40"
+        fi
+    fi
+    return 0
 }
 
 # ════════════════════════════════════════════════════════════════════════════
@@ -2308,6 +2344,21 @@ print_summary() {
     if [[ $LCD_REBOOT -eq 1 ]]; then
         printf '\n  %sReboot to finish the LCD:%s  sudo reboot\n' "$C_BOLD$C_YELLOW" "$C_OFF"
     fi
+    if [[ $WITH_SCREEN -eq 1 ]]; then
+        local screen_warning screen_state
+        screen_warning=$(status_screen_warning)
+        # The restart is asynchronous, so a later failure only shows up here.
+        if [[ -z $screen_warning ]]; then
+            screen_state=$(systemctl is-active lapcounter-status.service 2>/dev/null) || true
+            if [[ $screen_state == failed ]]; then
+                screen_warning="Status screen didn't start yet; it will try again automatically or after a reboot. Logs: journalctl -u lapcounter-status -n 40"
+            fi
+        fi
+        if [[ -n $screen_warning ]]; then
+            printf '\n  %sWarning:%s %s\n' "$C_BOLD$C_YELLOW" "$C_OFF" "$screen_warning"
+        fi
+    fi
+    return 0
 }
 
 # ════════════════════════════════════════════════════════════════════════════
