@@ -230,6 +230,45 @@ curl -fsSL https://raw.githubusercontent.com/SturgeonTechnologies/RCRaceHQ-LapCo
 - Logs: `journalctl -u lapcounter-rd -u lapcounter-status -f`.
   `--rd-station` can't be combined with `--display` or `--no-screen`.
 
+#### Troubleshooting desktop (Ctrl+Alt+F2)
+
+An `--rd-station` Pi also gets a simple desktop on **Ctrl+Alt+F2**, meant for
+someone who isn't technical and needs to fix something at the track. The race
+screen stays on Ctrl+Alt+F1, and **Ctrl+Alt+F3** is a normal text login.
+
+- **Switching:** press **Ctrl+Alt+F2** for the troubleshooting desktop and
+  **Ctrl+Alt+F1** to go back to the race screen. The **Back to race screen**
+  button does the same.
+- **Buttons:** big buttons for **Web browser**, **Files**, **Terminal**,
+  **Lap Counter**, **Lap Counter diagnostics**, **Restart lap counter**,
+  **Reboot**, **Shut down** and **Back to race screen**. Restart, Reboot and
+  Shut down ask for confirmation first, because timing stops while the app or
+  the Pi is down. Diagnostics opens `/settings/diagnostics`, or `/admin` on an
+  older app build that doesn't have that page.
+- **Main monitor:** the menu opens on the main monitor, placed the same way as
+  the race director session, so the touchscreen keeps showing the Stream Deck
+  layout.
+- **How it runs:** `lapcounter-troubleshoot.service` starts a second labwc on
+  tty2 with its own config in `/etc/lapcounter-troubleshoot/labwc` and its own
+  runtime directory (`/run/user/<uid>/lapcounter-troubleshoot`), so it never
+  takes the `wayland-0` socket the status screen uses. It runs at low priority
+  (`Nice=15`). The menu is drawn with pygame, which `--rd-station` already
+  installs. The extra packages are `pcmanfm` (Files) and `foot` (Terminal),
+  installed with `--no-install-recommends`: about 4.4 MB and 5.8 MB on top of
+  Chromium.
+- **Permissions:** the menu runs the four root actions (restart the app,
+  reboot, shut down, back to the race screen) through
+  `/usr/local/sbin/lapcounter-troubleshoot-action` with `sudo -n`. The sudoers
+  file `/etc/sudoers.d/lapcounter-troubleshoot` allows only those four, with no
+  extra arguments.
+- **Turning it off:** add `--no-troubleshoot-desktop`. The choice is saved in
+  `/etc/lapcounter-install.conf`, so re-runs and nightly updates keep it off,
+  and Ctrl+Alt+F2 is a text login again. `--troubleshoot-desktop` turns it back
+  on. `--no-rd-station` removes it too. Packages stay installed.
+- If the desktop can't be set up, the installer shows a warning and finishes;
+  the race screen isn't affected.
+- Logs: `journalctl -u lapcounter-troubleshoot -f`.
+
 **No Wi-Fi hardware.** When the Pi has no `wlan*` interface (for example a
 BigTreeTech CM wired into a router), the Wi-Fi section is left off the
 dashboard, the text screen and the HDMI bottom strip. Pis with `wlan0` show
@@ -424,6 +463,7 @@ Parts list, loop wiring and an ASCII schematic: [docs/hardware.md](docs/hardware
 | `files/openstint-learn` | Transponder learning helper (installed to `/usr/local/bin`) |
 | `files/lapcounter-decoder-control` | Starts or stops `openstint.service` to match Settings → Decoder (SDR, MyLaps, or both) |
 | `files/lapcounter-status` | Console / LCD status screen (installed to `/usr/local/sbin`) |
+| `files/lapcounter-troubleshoot-*` | Troubleshooting desktop menu, session and root helper for `--rd-station` Pis (Ctrl+Alt+F2) |
 | `files/lapcounter-ssm-register` | Registers the Pi with AWS Systems Manager ([Remote updates](#remote-updates-aws-systems-manager)) |
 | `.github/workflows/update-lapcounter.yml` | Re-runs the installer on the Pis through Systems Manager after a merge, or by hand |
 | `tests/` | pytest for the two helpers |

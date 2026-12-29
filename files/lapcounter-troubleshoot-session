@@ -1,0 +1,24 @@
+#!/bin/bash
+# Managed by RC Race HQ install.sh (troubleshooting desktop on tty2).
+# Runs inside the tty2 labwc (started with -s). Keeps the button menu open:
+# if it is closed, it comes back. Exiting this script ends labwc, and systemd
+# starts the session again.
+menu=/usr/local/sbin/lapcounter-troubleshoot-menu
+
+# Put the menu on the main monitor, not the touchscreen. The race director
+# session records which output is which in ~/.config/labwc/outputs.env.
+if [[ -r ${HOME}/.config/labwc/outputs.env ]] && command -v wlr-randr >/dev/null 2>&1; then
+    MAIN_OUTPUT="" TOUCH_OUTPUT=""
+    . "${HOME}/.config/labwc/outputs.env"
+    if [[ -n ${MAIN_OUTPUT:-} && -n ${TOUCH_OUTPUT:-} && $MAIN_OUTPUT != "$TOUCH_OUTPUT" ]]; then
+        # Same placement as the race director session, so switching screens
+        # doesn't rearrange them.
+        wlr-randr --output "$MAIN_OUTPUT" --pos 0,0 \
+                  --output "$TOUCH_OUTPUT" --pos 10000,10000 >/dev/null 2>&1 || true
+    fi
+fi
+
+while true; do
+    python3 -I "$menu" || true
+    sleep 1
+done

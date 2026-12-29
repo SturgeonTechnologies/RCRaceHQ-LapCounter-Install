@@ -28,6 +28,21 @@ def pi():
         src = src.replace("/run/user", str(root / "run"))
         src = src.replace("/etc/systemd/system/lapcounter-status.service", str(root / "status.service"))
         src = src.replace("/usr/local/sbin/lapcounter-status", str(root / "lapcounter-status"))
+        # Decoder control and the troubleshooting desktop install into system
+        # directories too; keep them inside the temp root.
+        for system_path in (
+            "/usr/local/sbin/lapcounter-decoder-control",
+            "/etc/systemd/system/lapcounter-decoder-control.service",
+            # Also matches "/usr/local/sbin/$f" in the troubleshoot file loop.
+            "/usr/local/sbin/lapcounter-troubleshoot",
+            "/etc/lapcounter-troubleshoot",
+            "/etc/pam.d/lapcounter-troubleshoot",
+            "/etc/sudoers.d/lapcounter-troubleshoot",
+            "/etc/systemd/system/lapcounter-troubleshoot.service",
+        ):
+            src = src.replace(system_path, str(root / "sys" / system_path.lstrip("/")))
+        for d in ("usr/local/sbin", "etc/systemd/system", "etc/pam.d", "etc/sudoers.d"):
+            (root / "sys" / d).mkdir(parents=True)
         for name, value in (
             ("APP_DIR", root / "opt"),
             ("STATE_FILE", root / "install.conf"),
@@ -49,6 +64,7 @@ def open_display(pi):
 HARNESS = r"""
 source "$T/lib.sh"
 export T
+PATH="$PATH:/usr/sbin:/sbin"   # visudo
 systemctl() {
     echo "$*" >> "$T/systemctl.log"
     case " $* " in
@@ -63,6 +79,7 @@ systemctl() {
 id() { if [[ $1 == -u ]]; then echo 1000; else command id "$@"; fi; }
 lcd_boot_dir() { return 1; }
 apt_install() { :; }
+apt_update() { :; }
 fetch_repo_file() { echo test > "$2"; }
 install() {
     local args=("$@")
@@ -76,6 +93,7 @@ write_file() {
         rm -f "$tmp"
         return 1
     fi
+    mkdir -p "$(dirname "$1")"   # like install -D
     mv "$tmp" "$1"
 }
 check_user() { TARGET_USER=pi; }
@@ -86,7 +104,7 @@ done
 
 check_result() {
     echo checked > "$T/checked"
-    printf 'RD_STATION=%s\nSCREEN=on\nRCRACEHQ_API_URL=%s\n' "$RD_STATION" "$RCRACEHQ_API_URL" > "$STATE_FILE"
+    printf 'RD_STATION=%s\nSCREEN=on\nRCRACEHQ_API_URL=%s\nTROUBLESHOOT_DESKTOP=%s\n' "$RD_STATION" "$RCRACEHQ_API_URL" "$TROUBLESHOOT_DESKTOP" > "$STATE_FILE"
     if [[ $DISPLAY_LATER == 1 ]]; then
         python3 -c 'import os, socket; s = socket.socket(socket.AF_UNIX); s.bind(os.environ["T"] + "/run/1000/wayland-0")'
     fi
