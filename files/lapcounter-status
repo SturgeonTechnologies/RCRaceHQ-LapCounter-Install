@@ -205,13 +205,27 @@ def wifi_hardware_present() -> bool:
 
 
 def mylaps_configured(st: State) -> bool:
-    """True when the app reports MyLaps RC4 as the configured decoder."""
-    return st.decoder.get("source") == "mylaps"
+    """True when the app reports MyLaps RC4 as an enabled decoder."""
+    return st.decoder.get("source") in ("mylaps", "both")
 
 
 def show_sdr(st: State) -> bool:
-    """RTL-SDR/OpenStint is shown unless MyLaps is configured and no dongle is plugged in."""
-    return st.sdr_present or not mylaps_configured(st)
+    """Show the SDR when it's enabled, and in MyLaps-only mode as before if a dongle is plugged in."""
+    if st.decoder.get("source") == "both":
+        return True
+    if mylaps_configured(st):
+        # MyLaps only: the SDR service is stopped on purpose. Show a plugged-in
+        # SDR only if an older setup still runs it.
+        return st.sdr_present and st.decoder_active
+    return True
+
+
+def sdr_feed(st: State) -> dict:
+    """The SDR's own status: separate in dual mode, otherwise the configured decoder's."""
+    if st.decoder.get("source") == "both":
+        feeds = st.decoder.get("decoders") or {}
+        return feeds.get("openstint") or {}
+    return st.decoder
 
 
 def sdr_problems(st: State) -> list[str]:
@@ -220,13 +234,12 @@ def sdr_problems(st: State) -> list[str]:
         out.append("SDR not plugged in (USB)")
     if not st.decoder_active:
         out.append("Decoder stopped")
-    # online/noise in /api/live describe the configured decoder, so they only
-    # speak for the SDR when OpenStint is the configured source.
-    ours = not mylaps_configured(st)
-    if ours and st.decoder_active and st.sdr_present and st.app_ok and not st.decoder.get("online"):
+    ours = st.decoder.get("source") != "mylaps"
+    feed = sdr_feed(st)
+    if ours and st.decoder_active and st.sdr_present and st.app_ok and not feed.get("online"):
         out.append("Decoder silent: no status lines")
-    noise = st.decoder.get("noise")
-    if ours and st.decoder.get("online") and isinstance(noise, (int, float)) and noise > NOISY_DBFS:
+    noise = feed.get("noise")
+    if ours and feed.get("online") and isinstance(noise, (int, float)) and noise > NOISY_DBFS:
         out.append(f"Noisy RF: {noise:.0f} dBFS (want -40s)")
     return out
 
@@ -267,9 +280,9 @@ def decoder_boxes(st: State) -> list[dict]:
     """One entry per decoder to show: name, issues, and a one-line detail."""
     boxes = []
     if show_sdr(st):
-        noise = st.decoder.get("noise")
+        noise = sdr_feed(st).get("noise")
         detail = ""
-        if not mylaps_configured(st) and isinstance(noise, (int, float)):
+        if st.decoder.get("source") != "mylaps" and isinstance(noise, (int, float)):
             detail = f"{noise:.0f} dBFS"
         boxes.append({"key": "sdr", "name": "RTL-SDR / OpenStint", "issues": sdr_problems(st),
                       "detail": detail, "noise": noise if detail else None})

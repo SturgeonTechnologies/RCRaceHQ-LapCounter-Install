@@ -2175,6 +2175,45 @@ EOF
     ok "Race Director station: main monitor -> ${RD_URL} (Chromium), touchscreen -> Stream Deck"
 }
 
+setup_decoder_control() {
+    # The app runs in containers; this host service starts and stops the SDR to
+    # match Settings -> Decoder. Keep OpenStint installed so ticking SDR works
+    # without running the installer again.
+    local helper
+    helper=$(mktemp)
+    if fetch_repo_file files/lapcounter-decoder-control "$helper"; then
+        install -o root -g root -m 0755 "$helper" /usr/local/sbin/lapcounter-decoder-control
+        rm -f "$helper"
+    else
+        rm -f "$helper"
+        warn "Couldn't install decoder control; the SDR decoder keeps running as before."
+        return 0
+    fi
+    write_file /etc/systemd/system/lapcounter-decoder-control.service 0644 <<EOF || true
+[Unit]
+Description=RC Race HQ: run the SDR decoder only when it is enabled
+After=docker.service network-online.target
+
+[Service]
+Type=simple
+Environment=LAPCOUNTER_APP_PORT=${APP_PORT}
+ExecStart=/usr/bin/python3 -I /usr/local/sbin/lapcounter-decoder-control
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
+EOF
+    systemctl daemon-reload
+    if systemctl enable --quiet lapcounter-decoder-control.service &&
+       systemctl restart lapcounter-decoder-control.service &&
+       /usr/bin/python3 -I /usr/local/sbin/lapcounter-decoder-control --once >/dev/null; then
+        ok "SDR decoder follows Settings -> Decoder"
+    else
+        warn "Decoder control isn't running. Logs: journalctl -u lapcounter-decoder-control -n 30"
+    fi
+}
+
 # ════════════════════════════════════════════════════════════════════════════
 #  8. Check
 # ════════════════════════════════════════════════════════════════════════════
@@ -2202,6 +2241,9 @@ check_result() {
 
     if systemctl is-active --quiet openstint.service; then
         ok "Decoder running"
+    elif [[ -x /usr/local/sbin/lapcounter-decoder-control ]] &&
+         [[ $(curl -fsS -m 3 "http://127.0.0.1:${APP_PORT}/api/live" 2>/dev/null | jq -r '.decoder.source // empty' 2>/dev/null || true) == mylaps ]]; then
+        ok "SDR decoder stopped: Settings uses MyLaps only"
     else
         warn "Decoder isn't running. Logs: journalctl -u openstint -n 30"
         failed=1
@@ -2505,6 +2547,7 @@ main() {
 
     step "Lap counter app"
     setup_app
+    setup_decoder_control
 
     step "Screen"
     setup_lcd

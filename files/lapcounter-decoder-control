@@ -1,0 +1,63 @@
+#!/usr/bin/env python3
+# Managed by RC Race HQ install.sh.
+# Run OpenStint only when Settings enables the SDR (SDR only, or SDR and MyLaps).
+import json
+import os
+import subprocess
+import sys
+import time
+import urllib.request
+
+PORT = os.environ.get("LAPCOUNTER_APP_PORT", "8080")
+UNIT = "openstint.service"
+
+
+def desired():
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{PORT}/api/live", timeout=3) as r:
+            data = json.load(r)
+        source = (data.get("decoder") or {}).get("source")
+    except (OSError, ValueError, AttributeError):
+        return None
+    if source in ("openstint", "both"):
+        return "on"
+    if source == "mylaps":
+        return "off"
+    return None
+
+
+def reconcile():
+    want = desired()
+    if want is None:
+        return None  # app unavailable: leave the decoder as it is
+    state = subprocess.run(["systemctl", "is-active", UNIT], capture_output=True,
+                           text=True, timeout=5).stdout.strip()
+    if want == "on" and state not in ("active", "activating", "reloading"):
+        subprocess.run(["systemctl", "start", UNIT], check=True, timeout=30)
+        print("SDR enabled in Settings: started " + UNIT, file=sys.stderr, flush=True)
+    elif want == "off" and state not in ("inactive", "failed"):
+        subprocess.run(["systemctl", "stop", UNIT], check=True, timeout=30)
+        print("SDR disabled in Settings: stopped " + UNIT, file=sys.stderr, flush=True)
+    return want
+
+
+def main():
+    if "--once" in sys.argv[1:]:
+        want = reconcile()
+        if want:
+            print(want)
+        return 0
+    last_error = None
+    while True:
+        try:
+            reconcile()
+            last_error = None
+        except (OSError, subprocess.SubprocessError) as exc:
+            if str(exc) != last_error:
+                print(f"could not reconcile {UNIT}: {exc}", file=sys.stderr, flush=True)
+            last_error = str(exc)
+        time.sleep(2)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -226,6 +226,7 @@ def test_both_decoders_one_red_one_green():
     assert ls.problems(st) == ["MyLaps RC4 offline"]
     # SDR service stopped, MyLaps healthy.
     st = both(decoder_active=False)
+    st.decoder["source"] = "both"  # both enabled, so a stopped SDR is a problem
     img = ls.draw_screen(st, now=0)
     left, right = img.getpixel((60, 306)), img.getpixel((420, 306))
     assert left[0] > left[1] and right[1] > right[0]
