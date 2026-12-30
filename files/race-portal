@@ -115,6 +115,13 @@ CLIENT_FORWARDING = frozenset({
     "x-forwarded-for", "x-forwarded-host", "x-forwarded-proto", "x-real-ip", "forwarded",
 })
 MAX_BODY = 1024 * 1024        # the app's own cap is 64 KiB
+# Uploads the app itself allows to be large. They are streamed to the app
+# instead of being held in memory here.
+LARGE_UPLOADS = {
+    "/settings/backup/upload": 2 * 1024 * 1024 * 1024 + 1024 * 1024,   # restore a backup file
+    "/settings/tv-screensaver/upload": 1024 * 1024 * 1024,             # screensaver videos
+}
+LARGE_UPLOAD_TIMEOUT = 1800
 UPSTREAM_TIMEOUT = 90         # > the app's 55 s live stream
 GRANT_REFRESH = 600           # re-run nft for a client at most every 10 min
 ALLOWED_REFRESH = 30          # trust an nft "already allowed" answer this long
@@ -392,19 +399,37 @@ def make_handler(cfg: Config, grants: GrantCache | None = None):
                 length = int(self.headers.get("Content-Length") or 0)
             except ValueError:
                 length = -1
-            if length < 0 or length > MAX_BODY:
+            limit = MAX_BODY
+            stream = False
+            if self.command == "POST":
+                large = LARGE_UPLOADS.get(self.path.split("?", 1)[0])
+                if large is not None:
+                    limit, stream = large, True
+            if length < 0 or length > limit:
                 self._send(413)
                 return True
-            body = self.rfile.read(length) if length else None
+            body = None if stream else (self.rfile.read(length) if length else None)
 
-            conn = http.client.HTTPConnection("127.0.0.1", cfg.app_port, timeout=UPSTREAM_TIMEOUT)
+            timeout = LARGE_UPLOAD_TIMEOUT if stream else UPSTREAM_TIMEOUT
+            conn = http.client.HTTPConnection("127.0.0.1", cfg.app_port, timeout=timeout)
             try:
                 conn.putrequest(self.command, self.path, skip_host=True, skip_accept_encoding=True)
                 for key, value in upstream_headers(self.headers, client):
                     conn.putheader(key, value)
-                if body is not None:
-                    conn.putheader("Content-Length", str(len(body)))
-                conn.endheaders(body)
+                if stream:
+                    conn.putheader("Content-Length", str(length))
+                    conn.endheaders()
+                    left = length
+                    while left > 0:
+                        chunk = self.rfile.read(min(65536, left))
+                        if not chunk:
+                            break
+                        conn.send(chunk)
+                        left -= len(chunk)
+                else:
+                    if body is not None:
+                        conn.putheader("Content-Length", str(len(body)))
+                    conn.endheaders(body)
                 resp = conn.getresponse()
             except OSError as err:
                 LOG.warning("app unreachable on :%d: %s", cfg.app_port, err)

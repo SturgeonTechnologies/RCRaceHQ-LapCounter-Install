@@ -2447,7 +2447,7 @@ EOF
 
 setup_backup_usb() {
     # Settings -> Backup keeps nightly backups in the data folder. This host
-    # service copies them to a USB stick when one is plugged in (sticks are
+    # service copies them to a USB stick an admin chose on Settings -> Backup (sticks are
     # mounted read-only for the app). Optional: the app works without it.
     local helper
     helper=$(mktemp)
@@ -2481,7 +2481,7 @@ EOF
     systemctl daemon-reload
     if systemctl enable --quiet lapcounter-backup-usb.service &&
        systemctl restart lapcounter-backup-usb.service; then
-        ok "Backups are copied to a USB stick when one is plugged in"
+        ok "USB backup copies are ready (off until turned on for a stick in Settings -> Backup)"
     else
         warn "USB backup copies aren't running. Logs: journalctl -u lapcounter-backup-usb -n 30"
     fi
