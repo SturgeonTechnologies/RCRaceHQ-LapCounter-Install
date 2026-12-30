@@ -1,0 +1,137 @@
+#!/usr/bin/env python3
+# Managed by RC Race HQ install.sh.
+# Copies the lap counter's stored backups to a plugged-in USB stick.
+# The sticks are mounted read-only for the app (license files), so this helper
+# runs as root, remounts a stick read-write only while it copies, then puts it
+# back to read-only. Status goes to <data>/backups/usb-status.json for
+# Settings -> Backup. Never logs file contents.
+import json
+import os
+import shutil
+import subprocess
+import sys
+import time
+
+DATA = os.environ.get("LAPCOUNTER_DATA_DIR", "/var/lib/lapcounter")
+BACKUPS = os.path.join(DATA, "backups")
+MEDIA = os.environ.get("LAPCOUNTER_MEDIA", "/media")
+STATUS = os.path.join(BACKUPS, "usb-status.json")
+KEEP_NIGHTLY = 7
+MIN_FREE = 50 * 1024 * 1024
+EXT = ".lcbak"
+FOLDER = "lapcounter-backups"
+
+
+def sticks():
+    try:
+        names = sorted(os.listdir(MEDIA))
+    except OSError:
+        return []
+    out = []
+    for n in names:
+        p = os.path.join(MEDIA, n)
+        if n.startswith("usb-") and os.path.ismount(p):
+            out.append(p)
+    return out
+
+
+def remount(path, mode):
+    subprocess.run(["mount", "-o", f"remount,{mode}", path], check=True, timeout=30,
+                   capture_output=True)
+
+
+def write_status(data):
+    try:
+        os.makedirs(BACKUPS, exist_ok=True)
+        tmp = STATUS + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f)
+        try:
+            st = os.stat(BACKUPS)
+            os.chown(tmp, st.st_uid, st.st_gid)
+        except OSError:
+            pass
+        os.replace(tmp, STATUS)
+    except OSError:
+        pass
+
+
+def read_status():
+    try:
+        with open(STATUS, encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def copy_to(stick):
+    dest = os.path.join(stick, FOLDER)
+    remount(stick, "rw")
+    copied = 0
+    try:
+        os.makedirs(dest, exist_ok=True)
+        for name in sorted(os.listdir(BACKUPS)):
+            if not name.endswith(EXT) or "-safety-" in name:
+                continue
+            src = os.path.join(BACKUPS, name)
+            dst = os.path.join(dest, name)
+            if not os.path.isfile(src):
+                continue
+            if os.path.exists(dst) and os.path.getsize(dst) == os.path.getsize(src):
+                continue
+            if shutil.disk_usage(stick).free < os.path.getsize(src) + MIN_FREE:
+                raise OSError("USB stick is full")
+            tmp = dst + ".part"
+            shutil.copyfile(src, tmp)
+            os.chmod(tmp, 0o600)
+            os.replace(tmp, dst)
+            copied += 1
+        nightly = sorted(n for n in os.listdir(dest) if n.endswith(EXT) and "-nightly-" in n)
+        for n in nightly[:-KEEP_NIGHTLY]:
+            os.remove(os.path.join(dest, n))
+        subprocess.run(["sync", "-f", stick], timeout=120, capture_output=True)
+    finally:
+        try:
+            remount(stick, "ro")
+        except (OSError, subprocess.SubprocessError):
+            pass
+    return copied
+
+
+def run_once():
+    found = sticks()
+    if not found or not os.path.isdir(BACKUPS):
+        return
+    stick = found[0]
+    try:
+        copied = copy_to(stick)
+    except (OSError, subprocess.SubprocessError) as exc:
+        reason = "USB stick is full" if "full" in str(exc) else "Couldn't write to the USB stick"
+        old = read_status()
+        if old.get("error") != reason:
+            print(f"backup usb: {reason}", file=sys.stderr, flush=True)
+        write_status({"error": reason, "stick": os.path.basename(stick), "checkedAt": int(time.time()),
+                      "copiedAt": old.get("copiedAt")})
+        return
+    old = read_status()
+    status = {"stick": os.path.basename(stick), "checkedAt": int(time.time()),
+              "copiedAt": int(time.time()) if copied or not old.get("copiedAt") else old.get("copiedAt")}
+    write_status(status)
+    if copied:
+        print(f"backup usb: copied {copied} backup(s) to {os.path.basename(stick)}", file=sys.stderr, flush=True)
+
+
+def main():
+    if "--once" in sys.argv[1:]:
+        run_once()
+        return 0
+    while True:
+        try:
+            run_once()
+        except Exception as exc:  # keep the helper alive
+            print(f"backup usb: {exc}", file=sys.stderr, flush=True)
+        time.sleep(60)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
