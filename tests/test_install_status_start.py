@@ -32,6 +32,8 @@ def pi():
         # directories too; keep them inside the temp root.
         for system_path in (
             "/usr/local/sbin/lapcounter-decoder-control",
+            "/usr/local/sbin/lapcounter-backup-usb",
+            "/etc/systemd/system/lapcounter-backup-usb.service",
             "/etc/systemd/system/lapcounter-decoder-control.service",
             # Also matches "/usr/local/sbin/$f" in the troubleshoot file loop.
             "/usr/local/sbin/lapcounter-troubleshoot",

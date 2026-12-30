@@ -529,3 +529,22 @@ def test_tv_page_is_a_display_page_unless_turned_off():
     assert portal.is_tool_page("/kiosk", tv=False)
     assert portal.Config.from_env({}).tv is True
     assert portal.Config.from_env({"PORTAL_TV": "0"}).tv is False
+
+
+def test_backup_restore_upload_over_1mb_is_streamed(monkeypatch, app_server):
+    srv, _ = _portal_with_app(monkeypatch, app_server, {})
+    try:
+        _FakeApp.seen = []
+        big = b"b" * (3 * 1024 * 1024)
+        status, _, _ = _req(srv.server_address[1], "racedecoder.local", "/settings/backup/upload",
+                            method="POST", data=big)
+        assert status == 200
+        assert _FakeApp.seen[-1]["body"] == big
+        assert _FakeApp.seen[-1]["content_lengths"] == [str(len(big))]
+        # Other posts keep the 1 MB cap.
+        with socket.create_connection(srv.server_address, timeout=5) as sock:
+            sock.sendall(b"POST /settings/backup/restore HTTP/1.1\r\nHost: racedecoder.local\r\nContent-Length: "
+                         + str(portal.MAX_BODY + 1).encode() + b"\r\n\r\n")
+            assert sock.recv(64).startswith(b"HTTP/1.0 413")
+    finally:
+        srv.shutdown()

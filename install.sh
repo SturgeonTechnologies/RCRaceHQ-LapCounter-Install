@@ -2445,6 +2445,48 @@ EOF
     fi
 }
 
+setup_backup_usb() {
+    # Settings -> Backup keeps nightly backups in the data folder. This host
+    # service copies them to a USB stick an admin chose on Settings -> Backup (sticks are
+    # mounted read-only for the app). Optional: the app works without it.
+    local helper
+    helper=$(mktemp)
+    if fetch_repo_file files/lapcounter-backup-usb "$helper"; then
+        if ! install -o root -g root -m 0755 "$helper" /usr/local/sbin/lapcounter-backup-usb; then
+            rm -f "$helper"
+            warn "Couldn't install USB backup copies; backups still work on the lap counter itself."
+            return 0
+        fi
+        rm -f "$helper"
+    else
+        rm -f "$helper"
+        warn "Couldn't install USB backup copies; backups still work on the lap counter itself."
+        return 0
+    fi
+    write_file /etc/systemd/system/lapcounter-backup-usb.service 0644 <<EOF || true
+[Unit]
+Description=RC Race HQ: copy lap counter backups to a USB stick
+After=local-fs.target
+
+[Service]
+Type=simple
+Environment=LAPCOUNTER_DATA_DIR=${APP_DATA_DIR}
+ExecStart=/usr/bin/python3 -I /usr/local/sbin/lapcounter-backup-usb
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target
+EOF
+    systemctl daemon-reload
+    if systemctl enable --quiet lapcounter-backup-usb.service &&
+       systemctl restart lapcounter-backup-usb.service; then
+        ok "USB backup copies are ready (off until turned on for a stick in Settings -> Backup)"
+    else
+        warn "USB backup copies aren't running. Logs: journalctl -u lapcounter-backup-usb -n 30"
+    fi
+}
+
 # ════════════════════════════════════════════════════════════════════════════
 #  8. Check
 # ════════════════════════════════════════════════════════════════════════════
@@ -2804,6 +2846,7 @@ main() {
     step "Lap counter app"
     setup_app
     setup_decoder_control
+    setup_backup_usb
 
     step "Screen"
     setup_lcd
