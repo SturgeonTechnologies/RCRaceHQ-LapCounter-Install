@@ -2079,7 +2079,7 @@ tmp=$(mktemp)
     echo '<labwc_config>'
     while IFS= read -r name; do
         [[ -n $name ]] || continue
-        printf '  <touch deviceName="%s" mapToOutput="%s"/>\n' "$(printf '%s' "$name" | esc)" "$touch_out"
+        printf '  <touch deviceName="%s" mapToOutput="%s" mouseEmulation="no"/>\n' "$(printf '%s' "$name" | esc)" "$touch_out"
     done < <(python3 -I /usr/local/sbin/lapcounter-status --touch-names 2>/dev/null)
     echo '  <windowRules>'
     # lapcounter-status already opens its window full screen (pygame.FULLSCREEN),
@@ -2089,6 +2089,7 @@ tmp=$(mktemp)
     # Belt and braces for the title bar ("python"): drop decorations even if the
     # window is not full screen. Ignored by labwc versions without this action.
     echo '      <action name="SetDecorations" decorations="none"/>'
+    echo "      <action name=\"FocusOutput\" output=\"$main_out\"/>"
     echo '    </windowRule>'
     # Any other window on this kiosk station gets no title bar either.
     echo '    <windowRule identifier="*" serverDecoration="no"/>'
@@ -2097,10 +2098,12 @@ tmp=$(mktemp)
     # again there, so it fills that monitor (labwc centres a full-screen window
     # that kept the smaller screen's size, which looked like a white box).
     # SetFullscreen only exists in very new labwc, so ToggleFullscreen is used.
-    echo '    <windowRule identifier="chromium*" serverDecoration="no">'
+    echo '    <windowRule identifier="*chromium*" serverDecoration="no">'
     echo '      <action name="ToggleFullscreen"/>'
     echo "      <action name=\"MoveToOutput\" output=\"$main_out\"/>"
     echo '      <action name="ToggleFullscreen"/>'
+    echo "      <action name=\"FocusOutput\" output=\"$main_out\"/>"
+    echo '      <action name="WarpCursor" to="window" x="center" y="center"/>'
     echo '    </windowRule>'
     echo '  </windowRules>'
     echo '</labwc_config>'

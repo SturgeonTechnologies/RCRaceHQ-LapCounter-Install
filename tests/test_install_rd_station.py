@@ -197,10 +197,11 @@ def test_window_rules_keep_both_windows_full_screen(tmp_path):
     assert 'serverDecoration="no"' in deck
     assert 'MoveToOutput" output="HDMI-A-1"' in deck
     assert "ToggleFullscreen" not in deck
-    chromium = window_rule(xml, 'identifier="chromium\\*"')
+    chromium = window_rule(xml, 'identifier="\\*chromium\\*"')
     # Leave full screen, move to the main monitor, full screen again there.
     actions = re.findall(r'<action name="(\w+)"(?: output="([\w-]+)")?', chromium)
-    assert actions == [("ToggleFullscreen", ""), ("MoveToOutput", "HDMI-A-2"), ("ToggleFullscreen", "")]
+    assert actions == [("ToggleFullscreen", ""), ("MoveToOutput", "HDMI-A-2"), ("ToggleFullscreen", ""),
+              ("FocusOutput", "HDMI-A-2"), ("WarpCursor", "")]
 
 
 def test_deck_window_opens_full_screen():
@@ -223,6 +224,7 @@ def test_disk_cleanup_is_safe():
 # ── Polish: no password prompt, mouse stays on the main monitor, no title bar ──
 
 import json
+import xml.etree.ElementTree as ET
 
 
 def test_chromium_policy_disables_password_and_autofill_prompts():
@@ -322,3 +324,37 @@ def test_deck_window_has_no_title_bar(tmp_path):
     assert '<windowRule identifier="*" serverDecoration="no"/>' in xml
     status = (INSTALL.parent / "files/lapcounter-status").read_text()
     assert "pygame.FULLSCREEN | pygame.NOFRAME" in status
+
+
+def test_cursor_starts_on_main_monitor(tmp_path):
+    # Swapped ports too: the actions must follow the detected outputs.
+    cases = [
+        ("a", {"HDMI-A-1": ("connected", "800x480"), "HDMI-A-2": ("connected", "2560x1080")},
+         "HDMI-A-1", "HDMI-A-2"),
+        ("b", {"HDMI-A-1": ("connected", "2560x1080"), "HDMI-A-2": ("connected", "800x480")},
+         "HDMI-A-2", "HDMI-A-1"),
+    ]
+    for name, outputs, touch, main in cases:
+        _, xml = run_rd_config(tmp_path / name, outputs)
+        root = ET.fromstring(xml)
+        touches = [dict(e.attrib) for e in root.findall("touch")]
+        assert touches == [{"deviceName": "BIQU BTT-HDMI5", "mapToOutput": touch, "mouseEmulation": "no"}]
+
+        rules = root.findall("windowRules/windowRule")
+        chromium = [r for r in rules if "chromium" in r.get("identifier", "")]
+        assert len(chromium) == 1
+        assert chromium[0].get("identifier") == "*chromium*"
+        assert [dict(a.attrib) for a in chromium[0].findall("action")] == [
+            {"name": "ToggleFullscreen"},
+            {"name": "MoveToOutput", "output": main},
+            {"name": "ToggleFullscreen"},
+            {"name": "FocusOutput", "output": main},
+            {"name": "WarpCursor", "to": "window", "x": "center", "y": "center"},
+        ]
+        deck = [r for r in rules if r.get("title") == "lapcounter-deck"]
+        assert len(deck) == 1
+        assert [dict(a.attrib) for a in deck[0].findall("action")] == [
+            {"name": "MoveToOutput", "output": touch},
+            {"name": "SetDecorations", "decorations": "none"},
+            {"name": "FocusOutput", "output": main},
+        ]
